@@ -1,22 +1,29 @@
 <?php
 session_start();
-require __DIR__.'/db.php';
+// Keep database bootstrap whitespace from interfering with sessions/HTTP headers.
+ob_start();
+require_once __DIR__.'/db.php';
+ob_end_clean();
+require_once __DIR__.'/node_permissions.php';
+require_once __DIR__.'/poll_lifetime.php';
+$dbzAccess=dbzAuthorize($conn,'messages',true);
+$canDocuments=dbzCan($dbzAccess,'documents');
 mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
-function reply($data,$status=200){http_response_code($status);header('Content-Type: application/json; charset=utf-8');echo json_encode($data,JSON_INVALID_UTF8_SUBSTITUTE);exit;}
+function reply($data,$status=200){http_response_code($status);header('Content-Type: application/json; charset=utf-8');header('Cache-Control: private, no-store');echo json_encode($data,JSON_INVALID_UTF8_SUBSTITUTE);exit;}
 function q($sql,$types='',...$args){global $conn;$s=$conn->prepare($sql);if($types)$s->bind_param($types,...$args);$s->execute();return $s;}
 function rows($sql,$types='',...$args){$s=q($sql,$types,...$args);$r=$s->get_result()->fetch_all(MYSQLI_ASSOC);$s->close();return $r;}
 function fail($msg,$status=422){reply(['error'=>$msg],$status);}
-function allowedPost($id,$uid){return rows("SELECT p.* FROM communication_posts p WHERE p.id=? AND p.kind IN ('poll','file') AND (p.all_employees=1 OR p.creator_id=? OR EXISTS(SELECT 1 FROM communication_recipients r WHERE r.post_id=p.id AND r.user_id=?))",'iii',$id,$uid,$uid)[0]??null;}
+function allowedPost($id,$uid){$pollOpen=dbzPollOpenSql();return rows("SELECT p.*, $pollOpen AS poll_open FROM communication_posts p WHERE p.id=? AND p.kind IN ('poll','file') AND (p.all_employees=1 OR p.creator_id=? OR EXISTS(SELECT 1 FROM communication_recipients r WHERE r.post_id=p.id AND r.user_id=?))",'iii',$id,$uid,$uid)[0]??null;}
 $uid=(int)($_SESSION['user_id']??0);
 $tx=false;
 try{
- if(!$uid||!($account=rows('SELECT id,role FROM users WHERE id=?','i',$uid)[0]??null))fail('Sign in first.',401);
- $isAdmin=$account['role']==='admin';
+ $isAdmin=$dbzAccess->isAdmin();
  if(empty($_SESSION['communication_csrf']))$_SESSION['communication_csrf']=bin2hex(random_bytes(32));
  if($_SERVER['REQUEST_METHOD']==='GET'){
   $action=$_GET['action']??'feed';
   if($action==='config')reply(['csrf'=>$_SESSION['communication_csrf'],'users'=>rows('SELECT id,full_name FROM users ORDER BY full_name,id')]);
   if($action==='download'){
+   if(!$canDocuments)fail('Document access denied.',403);
    $id=(int)($_GET['id']??0);
    $f=rows('SELECT * FROM communication_files WHERE id=?','i',$id)[0]??null;
    if(!$f||!allowedPost((int)$f['post_id'],$uid))fail('File not found.',404);
@@ -25,7 +32,10 @@ try{
   }
   if($action!=='feed')fail('Unknown action.',400);
   $documents=($_GET['scope']??'')==='documents';
-  $posts=rows("SELECT p.id,p.creator_id,p.kind,p.body,p.all_employees,p.created_at,u.full_name AS creator, (p.all_employees=1 OR p.creator_id=? OR EXISTS(SELECT 1 FROM communication_recipients ar WHERE ar.post_id=p.id AND ar.user_id=?)) AS can_download FROM communication_posts p JOIN users u ON u.id=p.creator_id WHERE p.kind IN ('poll','file') AND ((p.all_employees=1 OR p.creator_id=? OR EXISTS(SELECT 1 FROM communication_recipients r WHERE r.post_id=p.id AND r.user_id=?)) OR (?=1 AND p.kind='file')) ORDER BY p.created_at DESC,p.id DESC",'iiiii',$uid,$uid,$uid,$uid,(int)($documents&&$isAdmin));
+  if($documents&&!$canDocuments)fail('Document access denied.',403);
+  $kindFilter=$canDocuments?"p.kind IN ('poll','file')":"p.kind='poll'";
+  $pollOpen=dbzPollOpenSql();$pollRemaining=dbzPollRemainingMsSql();
+  $posts=rows("SELECT p.id,p.creator_id,p.kind,p.body,p.all_employees,p.created_at,u.full_name AS creator, CASE WHEN p.kind='poll' THEN $pollRemaining ELSE NULL END AS poll_remaining_ms, (p.all_employees=1 OR p.creator_id=? OR EXISTS(SELECT 1 FROM communication_recipients ar WHERE ar.post_id=p.id AND ar.user_id=?)) AS can_download FROM communication_posts p JOIN users u ON u.id=p.creator_id WHERE $kindFilter AND (p.kind<>'poll' OR $pollOpen) AND ((p.all_employees=1 OR p.creator_id=? OR EXISTS(SELECT 1 FROM communication_recipients r WHERE r.post_id=p.id AND r.user_id=?)) OR (?=1 AND p.kind='file')) ORDER BY p.created_at DESC,p.id DESC",'iiiii',$uid,$uid,$uid,$uid,(int)($documents&&$isAdmin));
   foreach($posts as &$p){$id=(int)$p['id'];$p['can_delete']=$p['kind']==='file'&&($isAdmin||(int)$p['creator_id']===$uid);$p['recipients']=$p['all_employees']?'All employees':implode(', ',array_column(rows('SELECT u.full_name FROM communication_recipients r JOIN users u ON u.id=r.user_id WHERE r.post_id=? ORDER BY u.full_name','i',$id),'full_name'));
    $p['files']=rows('SELECT id,filename,mime,size_bytes FROM communication_files WHERE post_id=?','i',$id);
    if($p['kind']==='poll'){$p['options']=rows('SELECT o.id,o.label,COUNT(v.user_id) AS votes FROM communication_options o LEFT JOIN communication_votes v ON v.post_id=o.post_id AND v.option_id=o.id WHERE o.post_id=? GROUP BY o.id,o.label ORDER BY o.id','i',$id);$p['my_vote']=rows('SELECT option_id FROM communication_votes WHERE post_id=? AND user_id=?','ii',$id,$uid)[0]['option_id']??null;}
@@ -35,6 +45,7 @@ try{
  if(!is_string($_POST['csrf']??null)||!hash_equals($_SESSION['communication_csrf'],$_POST['csrf']))fail('Invalid security token. Refresh the page.',403);
  $action=$_POST['action']??'';
  if($action==='delete_files'){
+  if(!$canDocuments)fail('Document access denied.',403);
   $ids=json_decode($_POST['file_ids']??'[]',true);
   if(!is_array($ids)||!count($ids)||count($ids)>500)fail('Select 1–500 files.');
   foreach($ids as $id)if(!is_int($id)||$id<1)fail('Invalid file ID.');
@@ -53,12 +64,33 @@ try{
 
  if($action==='vote'){
   $id=(int)($_POST['post_id']??0);$option=(int)($_POST['option_id']??0);$p=allowedPost($id,$uid);
-  if(!$p||$p['kind']!=='poll'||!rows('SELECT id FROM communication_options WHERE post_id=? AND id=?','ii',$id,$option))fail('Invalid poll option.');
-  q('INSERT INTO communication_votes(post_id,user_id,option_id) VALUES(?,?,?) ON DUPLICATE KEY UPDATE option_id=VALUES(option_id)','iii',$id,$uid,$option)->close();reply(['success'=>true]);
+  if(!$p||$p['kind']!=='poll')fail('Poll not found.',404);
+  if(!(int)$p['poll_open'])fail('This poll has expired.',410);
+  if(!rows('SELECT id FROM communication_options WHERE post_id=? AND id=?','ii',$id,$option))fail('Invalid poll option.');
+  // Repeat the lifetime and audience checks in the write itself so a request
+  // that crosses the cutoff after the initial validation cannot add a vote.
+  $pollOpen=dbzPollOpenSql();
+  $stmt=q("INSERT INTO communication_votes(post_id,user_id,option_id)
+    SELECT p.id, ?, o.id FROM communication_posts p
+    JOIN communication_options o ON o.post_id=p.id AND o.id=?
+    WHERE p.id=? AND p.kind='poll' AND $pollOpen
+      AND (p.all_employees=1 OR p.creator_id=? OR EXISTS(SELECT 1 FROM communication_recipients r WHERE r.post_id=p.id AND r.user_id=?))
+    ON DUPLICATE KEY UPDATE option_id=VALUES(option_id)",'iiiii',$uid,$option,$id,$uid,$uid);
+  $changed=$stmt->affected_rows;$stmt->close();
+  if($changed===0){
+   // An identical existing vote is also a zero-row update; distinguish it
+   // from a poll that expired or became unavailable during the request.
+   $p=allowedPost($id,$uid);
+   if(!$p||$p['kind']!=='poll')fail('Poll not found.',404);
+   if(!(int)$p['poll_open'])fail('This poll has expired.',410);
+   if(!rows('SELECT 1 FROM communication_votes WHERE post_id=? AND user_id=? AND option_id=?','iii',$id,$uid,$option))fail('Unable to save your vote. Refresh and try again.',409);
+  }
+  reply(['success'=>true]);
  }
  if($action!=='create')fail('Unknown action.',400);
  $kind=$_POST['kind']??'';$body=trim((string)($_POST['body']??''));
  if(!in_array($kind,['poll','file'],true))fail('Messages are preview-only. Only polls and file uploads are accepted.');
+ if($kind==='file'&&!$canDocuments)fail('Document access denied.',403);
  if($kind==='file')$body='';
  $all=$kind==='poll'||($_POST['all_employees']??'')==='1';
  $recipients=json_decode($_POST['recipients']??'[]',true);

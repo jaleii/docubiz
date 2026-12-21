@@ -55,7 +55,7 @@ function buildContractWord(array $project, string $template): string {
         $clientPrototype=$paragraphs[3]->cloneNode(true);
         foreach(['client_name','company_name_address','contact_number','email_address'] as $i=>$key) $replace($paragraphs[3+$i],'placeholder text',$v($key));
         // Add the summary's identifying references using the existing client-label style.
-        foreach(['Project Name:'=>$v('project_name'),'Contract Number:'=>$v('quotation_number'),'Source Quotation:'=>$v('source_quotation_number')] as $label=>$value){
+        foreach(['Project Name:'=>$v('project_name'),'Contract Number:'=>$v('quotation_number'),'Source Quotation:'=>(empty($project['source_quotation_id'])?'Created from scratch':$v('source_quotation_number'))] as $label=>$value){
             $p=$clientPrototype->cloneNode(true);$ts=$texts($p);$put($ts[0],$label);$replace($p,'placeholder text',$value);$body->insertBefore($p,$paragraphs[3]);
         }
         // Table 0: event details, two original cells per row.

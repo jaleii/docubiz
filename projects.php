@@ -1,6 +1,13 @@
 <?php
 
 session_start();
+// Keep database bootstrap whitespace from interfering with sessions/HTTP headers.
+ob_start();
+require_once __DIR__.'/db.php';
+ob_end_clean();
+require_once __DIR__.'/node_permissions.php';
+$dbzAccess = dbzAuthorize($conn, 'projects', (isset($_GET['project_detail']) || strpos($_SERVER['CONTENT_TYPE']??'', 'application/json')===0));
+
 
 if (!isset($_SESSION["user_id"])) {
 
@@ -39,10 +46,10 @@ if ($displayName === "") {
 // Gets user session role
 
 $userRoleSession = strtolower(trim($_SESSION["user_role"] ?? $_SESSION["role"] ?? "user"));
-$displayRole = ($userRoleSession === "admin") ? "Admin Staff" : "User";
+$displayRole = $dbzAccess->label();
 
-// Only admins may add, edit, or delete projects
-$isAdmin = ($userRoleSession === "admin");
+// Existing project UI and backend use this flag for project management only.
+$isAdmin = $dbzAccess->can('projects_manage');
 
 
 
@@ -550,25 +557,25 @@ body{background-color:#d8dcdb;color:#333;min-height:100vh}
 
           </a>
 
-          <a href="inventory.php" class="menu-item">
+          <?php if (dbzCan($dbzAccess, 'inventory')): ?><a href="inventory.php" class="menu-item">
 
                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg>
 
                <span>Inventory</span>
 
-          </a>
+          </a><?php endif; ?>
 
-          <a href="documents.php" class="menu-item">
+          <?php if (dbzCan($dbzAccess, 'documents')): ?><a href="documents.php" class="menu-item">
 
                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
 
                <span>Documents</span>
 
-          </a>
+          </a><?php endif; ?>
 
-         <?php if (($_SESSION["user_role"] ?? $_SESSION["role"] ?? "user") === "admin"): ?>
+         
 
-<a href="staff_management.php" class="menu-item">
+<?php if (dbzCan($dbzAccess, 'staff')): ?><a href="staff_management.php" class="menu-item">
 
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
 
@@ -584,21 +591,21 @@ body{background-color:#d8dcdb;color:#333;min-height:100vh}
 
           <span>Staff Management</span>
 
-</a>
+</a><?php endif; ?>
 
-<?php endif; ?>
 
-                   <?php if ($userRoleSession === "admin"): ?>
 
-          <a href="finances.php" class="menu-item">
+                   
+
+          <?php if (dbzCan($dbzAccess, 'finances')): ?><a href="finances.php" class="menu-item">
 
                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"></line><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg>
 
                <span>Finances</span>
 
-          </a>
+          </a><?php endif; ?>
 
-          <?php endif; ?>
+          
 
      </nav>
         <button type="button" class="menu-item sidebar-logout" id="sidebarLogoutButton" aria-label="Log Out" title="Log Out" aria-haspopup="dialog">

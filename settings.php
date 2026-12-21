@@ -1,5 +1,12 @@
 <?php
 session_start();
+// Keep database bootstrap whitespace from interfering with sessions/HTTP headers.
+ob_start();
+require_once __DIR__.'/db.php';
+ob_end_clean();
+require_once __DIR__.'/node_permissions.php';
+$dbzAccess = dbzAuthorize($conn, 'settings');
+
 if (empty($_SESSION['user_id'])) { header('Location: login.php'); exit; }
 require_once __DIR__.'/db.php';
 mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
@@ -93,7 +100,7 @@ $displayName = $account['full_name'];
 $parts = preg_split('/\s+/u', trim($displayName), -1, PREG_SPLIT_NO_EMPTY);
 $first = function($s) { return function_exists('mb_substr') ? mb_substr($s,0,1,'UTF-8') : (preg_match('/^./us',$s,$m)?$m[0]:''); };
 $avatarText = strtoupper($first($parts[0] ?? 'U').(count($parts)>1?$first(end($parts)):''));
-$isAdmin = $account['role'] === 'admin'; $displayRole = $isAdmin ? 'Admin Staff' : 'User';
+$isAdmin = $dbzAccess->isAdmin(); $displayRole = $dbzAccess->label();
 $_SESSION['user_name'] = $_SESSION['full_name'] = $displayName;
 $_SESSION['user_email'] = $_SESSION['email'] = $account['email'];
 // Do not change the login portal's role/session policy here.
@@ -508,28 +515,28 @@ function accountCsrf() { echo '<input type="hidden" name="csrf" value="'.setting
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
             <span>Projects</span>
           </a>
-          <a href="inventory.php" class="menu-item">
+          <?php if (dbzCan($dbzAccess, 'inventory')): ?><a href="inventory.php" class="menu-item">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg>
             <span>Inventory</span>
-          </a>
-          <a href="documents.php" class="menu-item">
+          </a><?php endif; ?>
+          <?php if (dbzCan($dbzAccess, 'documents')): ?><a href="documents.php" class="menu-item">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
             <span>Documents</span>
-          </a>
+          </a><?php endif; ?>
           
-          <?php if ($isAdmin): ?>
-          <a href="staff_management.php" class="menu-item">
+          
+          <?php if (dbzCan($dbzAccess, 'staff')): ?><a href="staff_management.php" class="menu-item">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
             <span>Staff Management</span>
-          </a>
-          <?php endif; ?>
+          </a><?php endif; ?>
+          
 
-          <?php if ($isAdmin): ?>
-          <a href="finances.php" class="menu-item">
+          
+          <?php if (dbzCan($dbzAccess, 'finances')): ?><a href="finances.php" class="menu-item">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"></line><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg>
             <span>Finances</span>
-          </a>
-          <?php endif; ?>
+          </a><?php endif; ?>
+          
         </nav>
       </aside>
       <main class="content-area">

@@ -1,5 +1,12 @@
 <?php
 session_start();
+// Keep database bootstrap whitespace from interfering with sessions/HTTP headers.
+ob_start();
+require_once __DIR__.'/db.php';
+ob_end_clean();
+require_once __DIR__.'/node_permissions.php';
+$dbzAccess = dbzAuthorize($conn, 'settings');
+
 if (!isset($_SESSION["user_id"])) {
     header("Location: login.php");
     exit;
@@ -16,8 +23,8 @@ if ($displayName === "") {
 }
 $avatarText = strtoupper(substr($displayName, 0, 2));
 $userRoleSession = strtolower(trim($_SESSION["user_role"] ?? $_SESSION["role"] ?? "user"));
-$isAdmin = ($userRoleSession === "admin");
-$displayRole = $isAdmin ? "Admin Staff" : "User";
+$isAdmin = $dbzAccess->isAdmin();
+$displayRole = $dbzAccess->label();
 function settingsEscape($value) {
     return htmlspecialchars((string)$value, ENT_QUOTES, "UTF-8");
 }
@@ -58,8 +65,8 @@ try {
 if (!$account) { $_SESSION = []; session_destroy(); header('Location: login.php'); exit; }
 $displayName = trim($account['full_name']) ?: $account['email'];
 $avatarText = strtoupper(substr($displayName, 0, 2));
-$isAdmin = $account['role'] === 'admin';
-$displayRole = $isAdmin ? 'Admin Staff' : 'User';
+$isAdmin = $dbzAccess->isAdmin();
+$displayRole = $dbzAccess->label();
 $securityReady = true;
 $recovery = ['recovery_email'=>'', 'recovery_phone'=>''];
 try {
@@ -610,27 +617,27 @@ $securityFlash = $_SESSION['security_flash'] ?? null; unset($_SESSION['security_
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
             <span>Projects</span>
           </a>
-          <a href="inventory.php" class="menu-item">
+          <?php if (dbzCan($dbzAccess, 'inventory')): ?><a href="inventory.php" class="menu-item">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg>
             <span>Inventory</span>
-          </a>
-          <a href="documents.php" class="menu-item">
+          </a><?php endif; ?>
+          <?php if (dbzCan($dbzAccess, 'documents')): ?><a href="documents.php" class="menu-item">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
             <span>Documents</span>
-          </a>
+          </a><?php endif; ?>
           
-          <?php if ($isAdmin): ?>
-          <a href="staff_management.php" class="menu-item">
+          
+          <?php if (dbzCan($dbzAccess, 'staff')): ?><a href="staff_management.php" class="menu-item">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
             <span>Staff Management</span>
-          </a>
-          <?php endif; ?>
-                   <?php if ($isAdmin): ?>
-          <a href="finances.php" class="menu-item">
+          </a><?php endif; ?>
+          
+                   
+          <?php if (dbzCan($dbzAccess, 'finances')): ?><a href="finances.php" class="menu-item">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"></line><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg>
             <span>Finances</span>
-          </a>
-          <?php endif; ?>
+          </a><?php endif; ?>
+          
         </nav>
         <button type="button" class="menu-item sidebar-logout" id="sidebarLogoutButton" aria-label="Log Out" title="Log Out" aria-haspopup="dialog">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 17l5-5-5-5"></path><path d="M15 12H3"></path><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path></svg>

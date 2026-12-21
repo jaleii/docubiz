@@ -8,7 +8,11 @@ function exportError($status, $message) {
     exit($message);
 }
 if (empty($_SESSION['user_id'])) exportError(401, 'Please log in.');
+ob_start();
 require_once __DIR__ . '/db.php';
+ob_end_clean();
+require_once __DIR__ . '/node_permissions.php';
+dbzAuthorize($conn, 'project_download', true);
 $id = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
 if (!$id) exportError(400, 'Invalid project ID.');
 if (!class_exists('ZipArchive') || !class_exists('DOMDocument')) {
@@ -16,14 +20,7 @@ if (!class_exists('ZipArchive') || !class_exists('DOMDocument')) {
 }
 $temp = null;
 try {
-    // Verify the current database role rather than trusting browser input.
-    $userId = (int) $_SESSION['user_id'];
-    $stmt = $conn->prepare('SELECT role FROM users WHERE id = ?');
-    $stmt->bind_param('i', $userId);
-    $stmt->execute();
-    $user = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if (!$user || $user['role'] !== 'admin') exportError(403, 'Admins only.');
+
     $stmt = $conn->prepare('SELECT p.* FROM projects p WHERE p.id = ?');
     $stmt->bind_param('i', $id);
     $stmt->execute();

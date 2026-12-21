@@ -1,7 +1,10 @@
 <?php
 session_start();
 
+// Keep database bootstrap whitespace from interfering with sessions/HTTP headers.
+ob_start();
 require_once "db.php";
+ob_end_clean();
 
 $loginError = "";
 
@@ -13,7 +16,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
         $loginError = "Please enter your email and password.";
     } else {
         $stmt = $conn->prepare(
-            "SELECT id, full_name, email, password
+            "SELECT id, full_name, email, password, role
              FROM users
              WHERE email = ?
              LIMIT 1"
@@ -33,7 +36,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                     $userId,
                     $fullName,
                     $userEmail,
-                    $hashedPassword
+                    $hashedPassword,
+                    $loginRole
                 );
 
                 if (
@@ -43,10 +47,13 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                     $stmt->close();
 
                     session_regenerate_id(true);
+                    $_SESSION = [];
 
                     $_SESSION["user_id"] = $userId;
                     $_SESSION["user_name"] = $fullName;
                     $_SESSION["user_email"] = $userEmail;
+                    $_SESSION["full_name"] = $fullName;
+                    $_SESSION["user_role"] = $_SESSION["role"] = $loginRole;
 
                     header("Location: dashboard.php");
                     exit;

@@ -1,6 +1,11 @@
 <?php
 // Included by projects.php after login and database initialization.
+if (!isset($dbzAccess) || !($dbzAccess instanceof DbzAccess)) {
+    http_response_code(403);
+    exit('Access denied.');
+}
 require __DIR__ . "/project_config.php";
+require_once __DIR__ . "/rental_event_links.php";
 function dbProjectQuery($sql,$params=[]) {
     global $conn;
     $stmt=$conn->prepare($sql);
@@ -101,7 +106,7 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
     $data=$json?json_decode(file_get_contents('php://input'),true):$_POST;
     $transaction=false;
     try {
-        if (!$isAdmin) throw new DomainException('Only admins may modify projects.');
+        if (!$dbzAccess->can('projects_manage')) dbProjectReply(['error'=>'Project management permission required.'],403);
         if (!is_array($data) || !is_string($data['csrf']??null) || !hash_equals($_SESSION['project_csrf'],$data['csrf'])) throw new DomainException('Invalid security token.');
         $action=$data['action']??'';
         $id=(int)($data['id']??$data['project_id']??0);
@@ -132,7 +137,7 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
                 if ($source===false) throw new InvalidArgumentException('Invalid rental quotation.');
                 if ($old && (int)$old['source_quotation_id']!==(int)$source) throw new InvalidArgumentException('The original quotation link cannot be changed.');
                 if ($source!==null) {
-                    $conn->begin_transaction(); $transaction=true;
+                    if (!$conn->begin_transaction()) throw new RuntimeException('Cannot start project transaction.'); $transaction=true;
                     $q=dbProjectQuery('SELECT * FROM projects WHERE id=? FOR UPDATE',[$source])->get_result()->fetch_assoc();
                     if (!$q||$q['project_type']!=='Rental Quotation'||(int)$q['terms_accepted']!==1||(!$old&&$q['status']==='Cancelled')) throw new InvalidArgumentException('Select an eligible rental quotation.');
                     if (dbProjectQuery('SELECT id FROM projects WHERE source_quotation_id=? AND id<>?',[$source,$id])->get_result()->num_rows) throw new InvalidArgumentException('This quotation already has an agreement.');
@@ -140,13 +145,20 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
                 $v['source_quotation_id']=$source;
             }
             if ($contract) {
-                $source=filter_var($data['source_quotation_id']??null,FILTER_VALIDATE_INT,['options'=>['min_range'=>1]]);
                 if (!$v['client_name']) throw new InvalidArgumentException('Enter client name.');
-                if (!$source||($old && $old['source_quotation_id'] && (int)$old['source_quotation_id']!==$source)) throw new InvalidArgumentException('Select the original catering quotation.');
-                $conn->begin_transaction(); $transaction=true;
-                $q=dbProjectQuery('SELECT * FROM projects WHERE id=? FOR UPDATE',[$source])->get_result()->fetch_assoc();
-                if (!$q||$q['project_type']!=='Catering Quotation'||(int)$q['terms_accepted']!==1||(!$old&&$q['status']==='Cancelled')) throw new InvalidArgumentException('Select an eligible catering quotation.');
-                if (dbProjectQuery('SELECT id FROM projects WHERE source_quotation_id=? AND id<>?',[$source,$id])->get_result()->num_rows) throw new InvalidArgumentException('This quotation already has a contract.');
+                // Standalone contracts use NULL, just like rental agreements.
+                // For an existing contract, the original source (including
+                // a NULL source) remains immutable.
+                $raw=$data['source_quotation_id']??null;
+                $source=($raw===null||$raw==='')?null:((is_int($raw)||is_string($raw))?filter_var($raw,FILTER_VALIDATE_INT,['options'=>['min_range'=>1]]):false);
+                if ($source===false) throw new InvalidArgumentException('Invalid catering quotation.');
+                if ($old && (int)$old['source_quotation_id']!==(int)$source) throw new InvalidArgumentException('The original quotation link cannot be changed.');
+                if ($source!==null) {
+                    if (!$conn->begin_transaction()) throw new RuntimeException('Cannot start project transaction.'); $transaction=true;
+                    $q=dbProjectQuery('SELECT * FROM projects WHERE id=? FOR UPDATE',[$source])->get_result()->fetch_assoc();
+                    if (!$q||$q['project_type']!=='Catering Quotation'||(int)$q['terms_accepted']!==1||(!$old&&$q['status']==='Cancelled')) throw new InvalidArgumentException('Select an eligible catering quotation.');
+                    if (dbProjectQuery('SELECT id FROM projects WHERE source_quotation_id=? AND id<>?',[$source,$id])->get_result()->num_rows) throw new InvalidArgumentException('This quotation already has a contract.');
+                }
                 $v['source_quotation_id']=$source;
                 foreach (['contract_transportation','contract_taxes','contract_reservation','contract_downpayment'] as $key) $v[$key]=contractMoney($data,$key)/100;
                 $price=contractMoney($data,'package_price');
@@ -203,7 +215,14 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
                 $v['rental_days']=$calc['days']; $v['rental_subtotal']=$calc['subtotal']; $v['quotation_total']=$calc['total'];
                 $v['quote_date']=$old['quote_date']??$projectConfig['today'];
             }
-            if (!$transaction) { $conn->begin_transaction(); $transaction=true; }
+            if (!$transaction) { if (!$conn->begin_transaction()) throw new RuntimeException('Cannot start project transaction.'); $transaction=true; }
+            // Serialize agreement edits with the per-event inventory editor.
+            $previousRentalItems = null;
+            if ($agreement && $old) {
+                $locked = dbProjectQuery('SELECT project_type,rental_items FROM projects WHERE id=? FOR UPDATE',[$id])->get_result()->fetch_assoc();
+                if (!$locked || (!empty($locked['project_type']) && $locked['project_type'] !== 'Rental Service Agreement')) throw new InvalidArgumentException('Rental agreement no longer exists.');
+                $previousRentalItems = $locked['project_type'] === 'Rental Service Agreement' ? $locked['rental_items'] : null;
+            }
             if ($old) {
                 $set=implode(',',array_map(fn($k)=>"`$k`=?",array_keys($v)));
                 dbProjectQuery("UPDATE projects SET $set WHERE id=?",array_merge(array_values($v),[$id]));
@@ -215,7 +234,9 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
                 $id=$conn->insert_id;
             }
             if (($catering || $rental) && empty($old['quotation_number'])) dbProjectQuery('UPDATE projects SET quotation_number=? WHERE id=?',[sprintf($agreement?'LVA-%s-%03d':($contract?'LVC-%s-%03d':'LVQ-%s-%03d'),substr($v['quote_date'],0,4),$id),$id]);
-            $conn->commit(); $transaction=false;
+            if ($agreement) rsSyncAgreementLinks($conn, $id, $previousRentalItems, $v['rental_items']);
+            if (!$conn->commit()) throw new RuntimeException('Unable to save project transaction.');
+            $transaction=false;
         } else throw new InvalidArgumentException('Invalid action.');
         if ($json) dbProjectReply(['success'=>true,'id'=>$id]);
         redirectProjects();

@@ -15,43 +15,23 @@ if (!isset($_SESSION['user_id'])) {
     header('Location: login.php');
     exit;
 }
-require_once 'db.php';
+
+// Keep database bootstrap whitespace from interfering with sessions/HTTP headers.
+ob_start();
+require_once __DIR__.'/db.php';
+ob_end_clean();
+require_once __DIR__.'/node_permissions.php';
+$dbzAccess = dbzAuthorize($conn, 'finances');
+
 if (!isset($conn) || !($conn instanceof mysqli)) {
     http_response_code(500);
     exit('Database connection is unavailable. Please check db.php.');
 }
 $userId = (int) $_SESSION['user_id'];
 
-$userStmt = $conn->prepare('SELECT full_name, email, role FROM users WHERE id = ? LIMIT 1');
-if (!$userStmt) {
-    error_log('Finance user query prepare failed: ' . $conn->error);
-    http_response_code(500);
-    exit('Unable to load your account. Please check the database setup.');
-}
-$userStmt->bind_param('i', $userId);
-$userStmt->execute();
-$userStmt->bind_result($dbFullName, $dbEmail, $dbRole);
-$userFound = $userStmt->fetch();
-$userStmt->close();
-if (!$userFound) {
-    session_unset();
-    session_destroy();
-    header('Location: login.php');
-    exit;
-}
-$_SESSION['user_name'] = $dbFullName;
-$_SESSION['full_name'] = $dbFullName;
-$_SESSION['user_email'] = $dbEmail;
-$_SESSION['user_role'] = $dbRole;
-$_SESSION['role'] = $dbRole;
-$userName = $dbFullName ?: 'User';
-$userEmail = $dbEmail ?: '';
-$isAdmin = ($dbRole === 'admin');
-/* ADMIN-ONLY ACCESS: block regular users from the Finances page. */
-if (!$isAdmin) {
-    header('Location: dashboard.php');
-    exit;
-}
+$userName = $_SESSION['user_name'] ?: 'User';
+$userEmail = $_SESSION['user_email'] ?? '';
+// Access is enforced by the user's Finances node.
 $nameParts = preg_split('/\s+/', trim($userName));
 $avatarInitials = count($nameParts) >= 2
     ? strtoupper(substr($nameParts[0], 0, 1) . substr(end($nameParts), 0, 1))
@@ -155,7 +135,9 @@ if (($_GET['export'] ?? '') === 'csv') {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!hash_equals($csrfToken, (string)($_POST['csrf_token'] ?? ''))) {
         $errorMessage = 'Your form session expired. Refresh the page and try again.';
-    } elseif (($_POST['form_action'] ?? '') === 'create_ledger') {
+    } elseif (in_array($_POST['form_action'] ?? '', ['create_ledger','edit_ledger'],true)) {
+        $editingLedger=($_POST['form_action']==='edit_ledger');
+        $editId=filter_var($_POST['ledger_id']??null,FILTER_VALIDATE_INT,['options'=>['min_range'=>1]]);
         $type = (string)($_POST['ledger_type'] ?? 'sales');
         $number = trim((string)($_POST['ledger_number'] ?? ''));
         $date = trim((string)($_POST['ledger_date'] ?? ''));
@@ -168,7 +150,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $quantities = $_POST['quantity'] ?? [];
         $validDate = DateTime::createFromFormat('Y-m-d', $date);
         $rows = [];
-        if (!in_array($type, ['sales','purchase','expense'], true)) {
+        if ($editingLedger && !$editId) {
+            $errorMessage = 'Invalid ledger selected.';
+        } elseif (!in_array($type, ['sales','purchase','expense'], true)) {
             $errorMessage = 'Please select a valid ledger type.';
         } elseif ($number === '' || strlen($number) > 80) {
             $errorMessage = 'Enter an invoice or reference number (maximum 80 characters).';
@@ -199,13 +183,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         if ($errorMessage === '') {
             try {
-                $conn->begin_transaction();
-                $headerStmt = $conn->prepare('INSERT INTO finance_ledgers (user_id, ledger_type, ledger_number, ledger_date, party_name, customer_name, notes) VALUES (?, ?, ?, ?, ?, ?, ?)');
-                if (!$headerStmt) throw new RuntimeException($conn->error);
-                $headerStmt->bind_param('issssss', $userId, $type, $number, $date, $party, $customer, $notes);
-                if (!$headerStmt->execute()) throw new RuntimeException($headerStmt->error);
-                $ledgerId = (int)$conn->insert_id;
-                $headerStmt->close();
+                if (!$conn->begin_transaction()) throw new RuntimeException('Unable to start transaction.');
+                if ($editingLedger) {
+                    $lock=$conn->prepare('SELECT id FROM finance_ledgers WHERE id=? FOR UPDATE');
+                    if (!$lock) throw new RuntimeException('Unable to lock ledger.');
+                    $lock->bind_param('i',$editId);
+                    if (!$lock->execute()) throw new RuntimeException('Unable to load ledger.');
+                    $lock->store_result(); $found=$lock->num_rows===1; $lock->close();
+                    if (!$found) throw new RuntimeException('Ledger no longer exists.');
+                    $ledgerId=$editId;
+                    $headerStmt=$conn->prepare('UPDATE finance_ledgers SET ledger_type=?,ledger_number=?,ledger_date=?,party_name=?,customer_name=?,notes=? WHERE id=?');
+                    if (!$headerStmt) throw new RuntimeException('Unable to prepare ledger update.');
+                    $headerStmt->bind_param('ssssssi',$type,$number,$date,$party,$customer,$notes,$ledgerId);
+                    if (!$headerStmt->execute()) throw new RuntimeException('Unable to update ledger.');
+                    $headerStmt->close();
+                    $remove=$conn->prepare('DELETE FROM finance_ledger_items WHERE ledger_id=?');
+                    if (!$remove) throw new RuntimeException('Unable to replace line items.');
+                    $remove->bind_param('i',$ledgerId);
+                    if (!$remove->execute()) throw new RuntimeException('Unable to replace line items.');
+                    $remove->close();
+                } else {
+                    $headerStmt = $conn->prepare('INSERT INTO finance_ledgers (user_id, ledger_type, ledger_number, ledger_date, party_name, customer_name, notes) VALUES (?, ?, ?, ?, ?, ?, ?)');
+                    if (!$headerStmt) throw new RuntimeException($conn->error);
+                    $headerStmt->bind_param('issssss', $userId, $type, $number, $date, $party, $customer, $notes);
+                    if (!$headerStmt->execute()) throw new RuntimeException($headerStmt->error);
+                    $ledgerId = (int)$conn->insert_id;
+                    $headerStmt->close();
+                }
                 $itemStmt = $conn->prepare('INSERT INTO finance_ledger_items (ledger_id, product_code, item_name, unit_price, quantity) VALUES (?, ?, ?, ?, ?)');
                 if (!$itemStmt) throw new RuntimeException($conn->error);
                 foreach ($rows as $row) {
@@ -213,7 +217,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     if (!$itemStmt->execute()) throw new RuntimeException($itemStmt->error);
                 }
                 $itemStmt->close();
-                $conn->commit();
+                if (!$conn->commit()) throw new RuntimeException('Unable to commit ledger.');
                 header('Location: finances.php?tab=' . urlencode($type === 'expense' ? 'expenses' : $type) . '&ledger_id=' . $ledgerId . '&saved=1');
                 exit;
             } catch (Throwable $e) {
@@ -223,7 +227,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     error_log('Finance rollback failed: ' . $rollbackError->getMessage());
                 }
                 error_log('Finance ledger save failed: ' . $e->getMessage());
-                $errorMessage = 'Save failed: ' . $e->getMessage();
+                $errorMessage = 'Unable to save ledger. Verify the details and try again.';
             }
         }
         $activeTab = $type === 'expense' ? 'expenses' : (in_array($type, ['sales','purchase'], true) ? $type : 'general');
@@ -232,11 +236,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!$deleteId || $deleteId < 1) {
             $errorMessage = 'Invalid ledger selected.';
         } else {
-            $deleteStmt = $conn->prepare('DELETE FROM finance_ledgers WHERE id = ? AND user_id = ?');
+            $deleteStmt = $conn->prepare('DELETE FROM finance_ledgers WHERE id = ?');
             if (!$deleteStmt) {
                 $errorMessage = 'Unable to prepare delete request.';
             } else {
-                $deleteStmt->bind_param('ii', $deleteId, $userId);
+                $deleteStmt->bind_param('i', $deleteId);
                 $deleteStmt->execute();
                 $deleted = $deleteStmt->affected_rows > 0;
                 $deleteStmt->close();
@@ -783,7 +787,7 @@ $tabLabels = ['general'=>'General Ledger','sales'=>'Sales Ledger','purchase'=>'P
         <button data-notification-bell class="icon-btn" type="button" aria-label="Notifications"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg></button>
         <div class="user-profile">
           <div class="profile-avatar"><?php echo finance_h($avatarInitials); ?></div>
-          <div class="profile-info"><span class="user-name"><?php echo finance_h($userName); ?></span><span class="user-role"><?php echo $isAdmin ? 'Admin Staff' : 'User'; ?></span></div>
+          <div class="profile-info"><span class="user-name"><?php echo finance_h($userName); ?></span><span class="user-role"><?php echo $dbzAccess->label(); ?></span></div>
         </div>
       </div>
     </header>
@@ -793,10 +797,10 @@ $tabLabels = ['general'=>'General Ledger','sales'=>'Sales Ledger','purchase'=>'P
         <a href="messages.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg><span>Messages</span></a>
         <a href="calendar.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg><span>Calendar</span></a>
         <a href="projects.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg><span>Projects</span></a>
-        <a href="inventory.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4a2 2 0 0 0-1 1.73v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg><span>Inventory</span></a>
-        <a href="documents.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg><span>Documents</span></a>
-        <?php if ($isAdmin): ?><a href="staff_management.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg><span>Staff Management</span></a><?php endif; ?>
-        <a href="finances.php" class="menu-item active"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"></line><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg><span>Finances</span></a>
+        <?php if (dbzCan($dbzAccess, 'inventory')): ?><a href="inventory.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4a2 2 0 0 0-1 1.73v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg><span>Inventory</span></a><?php endif; ?>
+        <?php if (dbzCan($dbzAccess, 'documents')): ?><a href="documents.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg><span>Documents</span></a><?php endif; ?>
+        <?php if (dbzCan($dbzAccess, 'staff')): ?><a href="staff_management.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg><span>Staff Management</span></a><?php endif; ?>
+        <?php if (dbzCan($dbzAccess, 'finances')): ?><a href="finances.php" class="menu-item active"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"></line><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg><span>Finances</span></a><?php endif; ?>
       </nav>
         <button type="button" class="menu-item sidebar-logout" id="sidebarLogoutButton" aria-label="Log Out" title="Log Out" aria-haspopup="dialog">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 17l5-5-5-5"></path><path d="M15 12H3"></path><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path></svg>
@@ -836,7 +840,7 @@ $tabLabels = ['general'=>'General Ledger','sales'=>'Sales Ledger','purchase'=>'P
               <?php foreach ($detailItems as $item): ?><tr><td><?php echo finance_h($item['code'] !== '' ? $item['code'] : '—'); ?></td><td><?php echo finance_h($item['name']); ?></td><td><?php echo finance_money($item['price']); ?></td><td><?php echo rtrim(rtrim(number_format($item['qty'], 2), '0'), '.'); ?></td><td><?php echo finance_money($item['total']); ?></td></tr><?php endforeach; ?>
               <tr><td colspan="4" style="text-align:right;">Total</td><td><?php echo finance_money($detailTotal); ?></td></tr>
             </tbody></table>
-            <div style="display:flex;justify-content:flex-end;padding:14px 20px;"><form method="post" data-confirm-ledger-delete onsubmit="if (this.dataset.docubizGuard !== '1') return false;"><input type="hidden" name="csrf_token" value="<?php echo finance_h($csrfToken); ?>"><input type="hidden" name="form_action" value="delete_ledger"><input type="hidden" name="ledger_id" value="<?php echo (int)$selectedLedger['id']; ?>"><button class="finance-action danger" type="submit">Delete Ledger</button></form></div>
+            <div style="display:flex;justify-content:flex-end;gap:10px;padding:14px 20px;"><button class="finance-action" type="button" id="editLedgerButton">Edit Ledger</button><form method="post" data-confirm-ledger-delete onsubmit="if (this.dataset.docubizGuard !== '1') return false;"><input type="hidden" name="csrf_token" value="<?php echo finance_h($csrfToken); ?>"><input type="hidden" name="form_action" value="delete_ledger"><input type="hidden" name="ledger_id" value="<?php echo (int)$selectedLedger['id']; ?>"><button class="finance-action danger" type="submit">Delete Ledger</button></form></div>
           </div>
           <?php else: ?><div class="invoice-card"><div class="finance-empty">Select a record above to view its details, or create a new ledger.</div></div><?php endif; ?>
         <?php endif; ?>
@@ -845,8 +849,8 @@ $tabLabels = ['general'=>'General Ledger','sales'=>'Sales Ledger','purchase'=>'P
   </div>
   <div class="modal-backdrop" id="ledgerModal" aria-hidden="true"><section class="finance-modal" role="dialog" aria-modal="true" aria-labelledby="ledgerModalTitle">
     <div class="finance-modal-head"><span id="ledgerModalTitle">Create Ledger</span><button type="button" id="closeLedgerModal" aria-label="Close">&times;</button></div>
-    <form class="finance-form" method="post" action="finances.php?tab=<?php echo finance_h($activeTab); ?>">
-      <input type="hidden" name="csrf_token" value="<?php echo finance_h($csrfToken); ?>"><input type="hidden" name="form_action" value="create_ledger">
+    <form class="finance-form" id="financeLedgerForm" method="post" action="finances.php?tab=<?php echo finance_h($activeTab); ?>" onsubmit="if(this.elements.form_action.value==='edit_ledger' && this.dataset.docubizGuard!=='1')return false;">
+      <input type="hidden" name="csrf_token" value="<?php echo finance_h($csrfToken); ?>"><input type="hidden" name="form_action" value="create_ledger"><input type="hidden" name="ledger_id" value="">
       <div class="finance-form-grid">
         <div class="finance-field"><label for="ledger_type">Ledger Type *</label><select id="ledger_type" name="ledger_type" required><option value="sales">Sales Ledger</option><option value="purchase">Purchase Ledger</option><option value="expense">Expenses</option></select></div>
         <div class="finance-field"><label for="ledger_number">Invoice / Reference Number *</label><input id="ledger_number" name="ledger_number" maxlength="80" required placeholder="e.g. INV-2026-001"></div>
@@ -867,13 +871,32 @@ $tabLabels = ['general'=>'General Ledger','sales'=>'Sales Ledger','purchase'=>'P
       const closeBtn = document.getElementById('closeLedgerModal');
       const cancelBtn = document.getElementById('cancelLedgerModal');
       const itemsWrap = document.getElementById('financeItems');
-      function openModal() { modal.classList.add('open'); modal.setAttribute('aria-hidden', 'false'); document.getElementById('ledger_number').focus(); }
+      const ledgerForm = document.getElementById('financeLedgerForm');
+      const selected = <?= json_encode($selectedLedger ? array_merge($selectedLedger,['items'=>$detailItems]) : null,JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_INVALID_UTF8_SUBSTITUTE) ?>;
+      const rowTemplate=itemsWrap.firstElementChild.cloneNode(true);
+      const today=ledgerForm.elements.ledger_date.value;
+      function fillLedger(data, editing) {
+        ledgerForm.reset();
+        ledgerForm.elements.form_action.value=editing?'edit_ledger':'create_ledger';
+        ledgerForm.elements.ledger_id.value=editing?data.id:'';
+        document.getElementById('ledgerModalTitle').textContent=editing?'Edit Ledger':'Create Ledger';
+        ledgerForm.querySelector('.finance-save').textContent=editing?'Save Changes':'Save Ledger';
+        const fields={ledger_type:'type',ledger_number:'number',ledger_date:'date',party_name:'party',customer_name:'customer',notes:'notes'};
+        for (const [field,key] of Object.entries(fields)) ledgerForm.elements[field].value=data?.[key]??(field==='ledger_date'?today:field==='ledger_type'?'sales':'');
+        itemsWrap.replaceChildren();
+        const rows=data?.items?.length?data.items:[{code:'',name:'',price:'',qty:1}];
+        for(const item of rows){const row=rowTemplate.cloneNode(true); for(const [field,key] of Object.entries({'product_code[]':'code','item_name[]':'name','unit_price[]':'price','quantity[]':'qty'}))row.querySelector('input[name="'+field+'"]').value=item[key]??'';itemsWrap.append(row);}
+        updateRemoveButtons();
+      }
+      function openModal(data=null, editing=false) { fillLedger(data,editing); modal.classList.add('open'); modal.setAttribute('aria-hidden', 'false'); document.getElementById('ledger_number').focus(); }
       function closeModal() { modal.classList.remove('open'); modal.setAttribute('aria-hidden', 'true'); }
-      openBtn.addEventListener('click', openModal);
-      closeBtn.addEventListener('click', closeModal);
-      cancelBtn.addEventListener('click', closeModal);
-      modal.addEventListener('click', function (e) { if (e.target === modal) closeModal(); });
-      document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeModal(); });
+      function discardModal(){if(!modal.classList.contains('open'))return;if(ledgerForm.elements.form_action.value==='edit_ledger'){if(window.DocubizConfirm)DocubizConfirm.ask('Discard changes?','All unsaved ledger changes will be lost.','Discard',closeModal);}else closeModal();}
+      openBtn.addEventListener('click',()=>openModal());
+      document.getElementById('editLedgerButton')?.addEventListener('click',()=>{if(selected)openModal(selected,true);});
+      closeBtn.addEventListener('click', discardModal);
+      cancelBtn.addEventListener('click', discardModal);
+      modal.addEventListener('click', function (e) { if (e.target === modal) discardModal(); });
+      document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !window.DocubizConfirm?.isOpen()) discardModal(); });
       document.getElementById('addFinanceItem').addEventListener('click', function () {
         const row = document.createElement('div'); row.className = 'finance-item-row';
         row.innerHTML = '<input name="product_code[]" maxlength="80" placeholder="Product code"><input name="item_name[]" maxlength="180" placeholder="Item / expense name" required><input type="number" name="unit_price[]" min="0" step="0.01" placeholder="Unit price" required><input type="number" name="quantity[]" min="0.01" step="0.01" value="1" placeholder="Qty" required><button type="button" class="remove-finance-item" aria-label="Remove item">&times;</button>';
@@ -886,14 +909,21 @@ $tabLabels = ['general'=>'General Ledger','sales'=>'Sales Ledger','purchase'=>'P
       itemsWrap.addEventListener('click', function (e) {
         if (e.target.classList.contains('remove-finance-item') && itemsWrap.querySelectorAll('.finance-item-row').length > 1) { e.target.closest('.finance-item-row').remove(); updateRemoveButtons(); }
       });
-      <?php if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === 'create_ledger' && $errorMessage !== ''): ?>
-      openModal();
+      <?php if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($_POST['form_action']??'',['create_ledger','edit_ledger'],true) && $errorMessage !== ''):
+        $retry=[]; foreach(['id'=>'ledger_id','type'=>'ledger_type','number'=>'ledger_number','date'=>'ledger_date','party'=>'party_name','customer'=>'customer_name','notes'=>'notes'] as $k=>$field) $retry[$k]=is_string($_POST[$field]??null)?$_POST[$field]:'';
+        $retry['items']=[];
+        foreach (is_array($_POST['item_name']??null)?$_POST['item_name']:[] as $i=>$ignored) {
+            $row=[]; foreach(['code'=>'product_code','name'=>'item_name','price'=>'unit_price','qty'=>'quantity'] as $k=>$field) $row[$k]=is_string($_POST[$field][$i]??null)?$_POST[$field][$i]:'';
+            $retry['items'][]=$row;
+        }
+      ?>
+      openModal(<?= json_encode($retry,JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_INVALID_UTF8_SUBSTITUTE) ?>,<?= ($_POST['form_action']==='edit_ledger')?'true':'false' ?>);
       <?php endif; ?>
     })();
   </script>
 <?php require __DIR__.'/notification_panel.php'; ?>
 <script src="record_confirmation.js?v=<?= substr(hash_file('sha256', __DIR__.'/record_confirmation.js'),0,12) ?>"></script>
-<script>document.querySelectorAll('form[data-confirm-ledger-delete]').forEach(f=>DocubizConfirm.guardForm(f,()=>['Delete ledger?','This ledger and all its line items will be permanently deleted. This cannot be undone.','Delete']));</script>
+<script>DocubizConfirm.guardForm(document.getElementById('financeLedgerForm'),()=>document.getElementById('financeLedgerForm').elements.form_action.value==='edit_ledger'?['Save changes?','Are you sure you want to update this ledger and its line items?','Save Changes']:null);document.querySelectorAll('form[data-confirm-ledger-delete]').forEach(f=>DocubizConfirm.guardForm(f,()=>['Delete ledger?','This ledger and all its line items will be permanently deleted. This cannot be undone.','Delete']));</script>
   <dialog class="logout-dialog" id="logoutDialog" aria-labelledby="logoutDialogTitle" aria-describedby="logoutDialogDescription">
     <h2 id="logoutDialogTitle">Log Out?</h2>
     <p id="logoutDialogDescription">Are you sure you want to log out of DocuBiz?</p>

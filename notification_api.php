@@ -6,23 +6,35 @@ date_default_timezone_set('Asia/Manila');
 function ntReply($data,$status=200){http_response_code($status);echo json_encode($data,JSON_INVALID_UTF8_SUBSTITUTE);exit;}
 $uid=(int)($_SESSION['user_id']??0);
 if(!$uid) ntReply(['error'=>'Please sign in.'],401);
-require __DIR__.'/db.php';
+// Keep database bootstrap whitespace from interfering with sessions/HTTP headers.
+ob_start();
+require_once __DIR__.'/db.php';
+ob_end_clean();
+require_once __DIR__.'/node_permissions.php';
+$dbzAccess=dbzAuthorize($conn,'dashboard',true);
 require_once __DIR__.'/rental_stock.php';
 require_once __DIR__.'/notification_preferences.php';
+require_once __DIR__.'/poll_lifetime.php';
 mysqli_report(MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
 function ntQuery($sql,$types='',...$args){global $conn;$s=$conn->prepare($sql);if($types)$s->bind_param($types,...$args);$s->execute();return $s;}
 function ntRows($sql,$types='',...$args){$s=ntQuery($sql,$types,...$args);$r=$s->get_result()->fetch_all(MYSQLI_ASSOC);$s->close();return $r;}
 function ntKey(...$parts){return hash('sha256',json_encode($parts,JSON_INVALID_UTF8_SUBSTITUTE));}
 function ntDate($date){return date('M j, Y',strtotime($date));}
 function ntCalendar($date){return 'calendar.php?month='.date('n',strtotime($date)).'&year='.date('Y',strtotime($date));}
-function ntItems($uid){
+function ntItems($uid, DbzAccess $access){
  $items=[];
  $today=new DateTimeImmutable('today');$end=$today->modify('+7 days')->format('Y-m-d');$day=$today->format('Y-m-d');
  // SQL timestamps use the database clock for activity ages; reminders use the Manila calendar date.
  $add=function($key,$kind,$creator,$description,$url,$age=0,$legacy=false)use(&$items){$items[$key]=['id'=>$key,'kind'=>$kind,'creator'=>$creator,'description'=>$description,'url'=>$url,'age_seconds'=>max(0,(int)$age),'legacy_read'=>$legacy];};
- $visible="p.creator_id<>? AND (p.kind='poll' OR (p.kind='file' AND EXISTS(SELECT 1 FROM communication_files f WHERE f.post_id=p.id))) AND (p.all_employees=1 OR EXISTS(SELECT 1 FROM communication_recipients r WHERE r.post_id=p.id AND r.user_id=?))";
- foreach(ntRows("SELECT p.id,p.kind,p.body,u.full_name AS creator,TIMESTAMPDIFF(SECOND,p.created_at,CURRENT_TIMESTAMP) AS age_seconds,(n.post_id IS NOT NULL) AS was_read FROM communication_posts p JOIN users u ON u.id=p.creator_id LEFT JOIN notification_reads n ON n.post_id=p.id AND n.user_id=? WHERE $visible",'iii',$uid,$uid,$uid) as $r){
-  $add(ntKey('post',$r['id']),$r['kind'],$r['creator'],$r['kind']==='file'?'Shared a file with you.':'Created a poll about “'.$r['body'].'”',$r['kind']==='file'?'documents.php':'dashboard.php',$r['age_seconds'],(bool)$r['was_read']);
+ $visibleKind = $access->can('documents')
+  ? "(p.kind='poll' OR (p.kind='file' AND EXISTS(SELECT 1 FROM communication_files f WHERE f.post_id=p.id)))"
+  : "p.kind='poll'";
+ $pollOpen=dbzPollOpenSql();$pollRemaining=dbzPollRemainingMsSql();
+ $visible="p.creator_id<>? AND $visibleKind AND (p.kind<>'poll' OR $pollOpen) AND (p.all_employees=1 OR EXISTS(SELECT 1 FROM communication_recipients r WHERE r.post_id=p.id AND r.user_id=?))";
+ foreach(ntRows("SELECT p.id,p.kind,p.body,u.full_name AS creator,CASE WHEN p.kind='poll' THEN $pollRemaining ELSE NULL END AS poll_remaining_ms,TIMESTAMPDIFF(SECOND,p.created_at,CURRENT_TIMESTAMP) AS age_seconds,(n.post_id IS NOT NULL) AS was_read FROM communication_posts p JOIN users u ON u.id=p.creator_id LEFT JOIN notification_reads n ON n.post_id=p.id AND n.user_id=? WHERE $visible",'iii',$uid,$uid,$uid) as $r){
+  $key=ntKey('post',$r['id']);
+  $add($key,$r['kind'],$r['creator'],$r['kind']==='file'?'Shared a file with you.':'Created a poll about “'.$r['body'].'”',$r['kind']==='file'?'documents.php':'dashboard.php',$r['age_seconds'],(bool)$r['was_read']);
+  if($r['kind']==='poll')$items[$key]['poll_remaining_ms']=(int)$r['poll_remaining_ms'];
  }
  // Shared calendar and project records are already visible to every authenticated account.
  foreach(ntRows("SELECT e.*,u.full_name AS creator,TIMESTAMPDIFF(SECOND,COALESCE(e.updated_at,e.created_at),CURRENT_TIMESTAMP) AS age_seconds FROM events e LEFT JOIN users u ON u.id=e.created_by") as $r){
@@ -47,17 +59,44 @@ function ntItems($uid){
  // Tasks are private, even for administrators viewing their own notifications.
  foreach(ntRows('SELECT id,task_title,deadline FROM tasks WHERE user_id=? AND deadline<=?','is',$uid,$end) as $r){$date=$r['deadline'];$stage=$date<$day?'overdue':($date===$day?'today':($date===$today->modify('+1 day')->format('Y-m-d')?'tomorrow':'within7'));$labels=['overdue'=>'Overdue task','today'=>'Task due today','tomorrow'=>'Task due tomorrow','within7'=>'Upcoming task'];$add(ntKey('task',$r['id'],$date,$stage),'task','My tasks',$labels[$stage].': '.$r['task_title'].' — '.ntDate($date),'dashboard.php');}
  // Inventory is shared in the existing Inventory module. Threshold is a simple configurable default.
+ if ($access->can('inventory')) {
  $lowStock=5;
  $inventory=ntRows('SELECT id,product_name,quantity FROM inventory_items');$stock=null;
- try{$stock=rsSnapshot($GLOBALS['conn'],$inventory);}catch(Throwable $e){error_log($e->getMessage());}
- foreach($inventory as $r){
+ try{$stock=rsSnapshot($GLOBALS['conn']);}catch(Throwable $e){error_log($e->getMessage());}
+ // Without a valid stock snapshot, do not present raw totals as availability.
+ if ($stock) foreach($inventory as $r){
   if($r['quantity']===null)continue;
-  $v=$stock['stock'][(int)$r['id']]??null;$available=$v===null?(int)$r['quantity']:$v['available'];
+  $v=$stock['stock'][(int)$r['id']]??null;$available=$v===null?null:$v['available'];
   if($available===null||$available>$lowStock)continue;
   if($v&&$v['in_use']>0){$add(ntKey('rental-stock',$r['id'],$available,$v['in_use']),'inventory','Inventory',($available===0?'No scheduled stock available: ':'Low scheduled availability: ').$r['product_name'].' ('.$available.' available, '.$v['in_use'].' in use'.($v['shortage']?', short by '.$v['shortage']:'').')','inventory.php');}
   else{$add(ntKey('stock',$r['id'],$r['quantity']),'inventory','Inventory',($r['quantity']==0?'Out of stock: ':'Low stock: ').$r['product_name'].' ('.$r['quantity'].' remaining)','inventory.php');}
  }
- if($stock&&$stock['partial']){$add(ntKey('stock-unlinked',$stock['unmapped'],$stock['invalid']),'inventory','Inventory','Rental stock figures are incomplete. Review unlinked or invalid rental items.','inventory.php');}
+ if ($stock) {
+  $byEvent=[];
+  foreach ($stock['issues'] as $issue) $byEvent[$issue['project_id']][]=$issue;
+  foreach ($byEvent as $projectId=>$eventIssues) {
+   $first=$eventIssues[0];
+   $url=$access->can('inventory_manage')?'rental_inventory_mapping.php?'.http_build_query(['agreement_id'=>$projectId,'item'=>$first['rental_name']]):'inventory.php';
+   $warningLabels=[
+    'Unlinked'=>'Not linked to inventory',
+    'Missing or duplicate inventory record'=>'Check selected inventory items',
+    'Mixed allocation modes'=>'Choose one counting option',
+    'Invalid allocated quantity'=>'Check linked quantities',
+    'Split quantities need review'=>'Linked quantities do not match the rental quantity'
+   ];
+   $reason=$warningLabels[$first['reason']]??'Check inventory links';
+   $description=$first['project_name'].' (#'.$projectId.'): '.$first['quantity'].' × '.$first['rental_name'].' — '.$reason.'.';
+   $remaining=count($eventIssues)-1;
+   if($remaining>0)$description.=' '.$remaining.' more item'.($remaining===1?' needs':'s need').' attention.';
+   $description.=$access->can('inventory_manage')?' Open Rental Inventory Links to fix.':' Ask an inventory manager to fix.';
+   $add(ntKey('stock-event-links',$projectId,$eventIssues),'inventory','Inventory',$description,$url);
+  }
+  $otherInvalid=array_values(array_diff($stock['invalid'],array_keys($byEvent)));
+  if ($otherInvalid) $add(ntKey('stock-event-invalid',$otherInvalid),'inventory','Inventory','Some rental agreements have missing or incorrect details. Check them in Projects.','projects.php');
+ } else {
+  $add(ntKey('stock-availability-unavailable'),'inventory','Inventory','Unable to check available inventory. Refresh the page or contact an administrator.','inventory.php');
+ }
+ }
  $reads=[];foreach(ntRows('SELECT notification_key FROM notification_activity_reads WHERE user_id=?','i',$uid) as $r)$reads[$r['notification_key']]=true;
  foreach($items as $key=>&$item){$item['unread']=!isset($reads[$key])&&!$item['legacy_read'];unset($item['legacy_read']);}unset($item);
  uasort($items,function($a,$b){return $a['age_seconds']<=>$b['age_seconds']?:strcmp($a['id'],$b['id']);});
@@ -71,7 +110,12 @@ try{
  if($method==='POST'&&(!is_string($_POST['csrf']??null)||!hash_equals($_SESSION['notification_csrf'],$_POST['csrf'])))ntReply(['error'=>'Refresh the page and try again.'],403);
  // Apply the signed-in user's saved in-app preferences before listing or marking notifications.
  $prefs=npLoad($conn,$uid);
- $items=npFilterInApp(ntItems($uid),$prefs);
+ $items=npFilterInApp(ntItems($uid,$dbzAccess),$prefs);
+ $items=array_filter($items,static function($item)use($dbzAccess){
+  if($item['kind']==='file')return dbzCan($dbzAccess,'documents');
+  if($item['kind']==='inventory')return dbzCan($dbzAccess,'inventory');
+  return true;
+ });
  if($method==='POST'){
   $action=$_POST['action']??'';
   if($action==='read'){$id=$_POST['id']??'';if(!is_string($id)||!isset($items[$id]))ntReply(['error'=>'Notification not found.'],404);$keys=[$id];}

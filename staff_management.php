@@ -1,55 +1,21 @@
-
 <?php
 ini_set('display_errors', '0');
 ini_set('display_startup_errors', '0');
 error_reporting(E_ALL);
 
 session_start();
+// Keep database bootstrap whitespace from interfering with sessions/HTTP headers.
+ob_start();
+require_once __DIR__.'/db.php';
+ob_end_clean();
+require_once __DIR__.'/node_permissions.php';
+$dbzAccess = dbzAuthorize($conn, 'staff');
 
-if (!isset($_SESSION["user_id"])) {
-    header("Location: login.php");
-    exit;
-}
 
-require_once "db.php";
-
-$userId = (int) $_SESSION["user_id"];
-
-$roleStmt = $conn->prepare(
-    "SELECT full_name, email, role FROM users WHERE id = ? LIMIT 1"
-);
-
-if (!$roleStmt) {
-    error_log("Staff role check error: " . $conn->error);
-    http_response_code(500);
-    exit("Unable to verify your account. Please check the database configuration.");
-}
-
-$roleStmt->bind_param("i", $userId);
-$roleStmt->execute();
-$roleStmt->bind_result($dbFullName, $dbEmail, $dbRole);
-$userFound = $roleStmt->fetch();
-$roleStmt->close();
-
-if (!$userFound || !in_array($dbRole, ["admin", "user"], true)) {
-    session_unset();
-    session_destroy();
-    header("Location: login.php");
-    exit;
-}
-
-if ($dbRole !== "admin") {
-    header("Location: dashboard.php");
-    exit;
-}
-
-$_SESSION["user_role"] = $dbRole;
-$_SESSION["role"] = $dbRole;
-$_SESSION["user_name"] = $dbFullName;
-$_SESSION["full_name"] = $dbFullName;
-$_SESSION["user_email"] = $dbEmail;
-
-$userName = trim($dbFullName) ?: ($dbEmail ?: "Admin");
+require_once __DIR__ . '/node_permission_admin.php';
+$userId = $dbzAccess->userId();
+$userName = trim($_SESSION['user_name']) ?: ($_SESSION['user_email'] ?: 'User');
+$canAssignNodes = $dbzAccess->can('manage_permissions');
 $nameParts = preg_split('/\s+/', $userName);
 
 if (count($nameParts) >= 2) {
@@ -70,6 +36,44 @@ function redirectStaff($message) {
     exit;
 }
 
+// Both the node editor and ordinary staff record operations require a CSRF token.
+if (empty($_SESSION['staff_csrf'])) $_SESSION['staff_csrf'] = bin2hex(random_bytes(32));
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!is_string($_POST['staff_csrf'] ?? null) || !hash_equals($_SESSION['staff_csrf'], $_POST['staff_csrf'])) {
+        dbzReject(403, 'Invalid request token. Refresh the page and try again.');
+    }
+    if (($_POST['action'] ?? '') === 'assign_nodes') {
+        if (!$canAssignNodes) dbzReject(403, 'Only administrators may assign permissions.');
+        $target = filter_var($_POST['account_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $revision = $_POST['node_revision'] ?? null;
+        // An absent nodes[] is intentional only for a complete submitted checkbox form.
+        if (!$target || !is_string($revision) || !preg_match('/^[a-f0-9]{64}$/D', $revision)
+            || ($_POST['node_form_complete'] ?? '') !== '1') {
+            redirectStaff('Invalid permission form. Refresh the page and try again.');
+        }
+        try {
+            $nodes = dbzValidateNodes($_POST['nodes'] ?? []);
+            dbzSaveUserNodes($conn, $dbzAccess, $target, $nodes, $revision);
+            redirectStaff('User permissions updated successfully.');
+        } catch (DomainException | InvalidArgumentException $error) {
+            redirectStaff($error->getMessage());
+        } catch (Throwable $error) {
+            error_log('Node assignment: ' . $error->getMessage());
+            redirectStaff('Unable to save user permissions. No changes were committed.');
+        }
+    }
+}
+
+$nodeAccounts = [];
+$nodeLoadError = false;
+if ($canAssignNodes) {
+    try {
+        $nodeAccounts = dbzAdminAccounts($conn, $dbzAccess);
+    } catch (Throwable $error) {
+        error_log('Node accounts: ' . $error->getMessage());
+        $nodeLoadError = true;
+    }
+}
 /*
  * All create, edit, and delete actions are handled by PHP.
  * The staff table is separate from the users login table.
@@ -538,7 +542,7 @@ body {
             <div class="profile-avatar"><?= h($avatarInitials) ?></div>
             <div class="profile-info">
                 <span class="user-name"><?= h($userName) ?></span>
-                <span class="user-role">Admin Staff</span>
+                <span class="user-role"><?= h($dbzAccess->label()) ?></span>
             </div>
         </div>
     </div>
@@ -551,10 +555,10 @@ body {
     <a href="messages.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Messages</span></a>
     <a href="calendar.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span>Calendar</span></a>
     <a href="projects.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>Projects</span></a>
-    <a href="inventory.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg><span>Inventory</span></a>
-    <a href="documents.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg><span>Documents</span></a>
-    <a href="staff_management.php" class="menu-item active"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>Staff Management</span></a>
-    <a href="finances.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg><span>Finances</span></a>
+    <?php if (dbzCan($dbzAccess, 'inventory')): ?><a href="inventory.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg><span>Inventory</span></a><?php endif; ?>
+    <?php if (dbzCan($dbzAccess, 'documents')): ?><a href="documents.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg><span>Documents</span></a><?php endif; ?>
+    <?php if (dbzCan($dbzAccess, 'staff')): ?><a href="staff_management.php" class="menu-item active"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>Staff Management</span></a><?php endif; ?>
+    <?php if (dbzCan($dbzAccess, 'finances')): ?><a href="finances.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg><span>Finances</span></a><?php endif; ?>
 </nav>
         <button type="button" class="menu-item sidebar-logout" id="sidebarLogoutButton" aria-label="Log Out" title="Log Out" aria-haspopup="dialog">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 17l5-5-5-5"></path><path d="M15 12H3"></path><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path></svg>
@@ -586,6 +590,72 @@ body {
     <div class="notice"><?= h($message) ?></div>
 <?php endif; ?>
 
+<?php if ($canAssignNodes): ?>
+<details class="staff-table-card node-card" <?= is_string($_GET['message'] ?? null) && stripos($_GET['message'], 'permission') !== false ? 'open' : '' ?>>
+  <summary>Manage User Permissions</summary>
+  <p class="node-hint">Select any combination of additional access nodes for an existing login account. Dashboard, Messages, Projects (view), Calendar and personal Settings are always available. Administrators have full access and cannot be restricted here.</p>
+  <?php if ($nodeLoadError): ?>
+    <p role="alert">Permissions could not be loaded. Refresh the page after checking the database migration.</p>
+  <?php elseif (!$nodeAccounts): ?><p>No accounts available.</p>
+  <?php else: ?>
+    <label class="node-search-label" for="nodeAccountSearch">Find a user</label>
+    <input id="nodeAccountSearch" class="node-search" type="search" placeholder="Search by name or email">
+    <div class="node-account-list">
+      <?php foreach ($nodeAccounts as $account): $accountId = (int) $account['id']; ?>
+        <section class="node-account" data-search="<?= h($account['full_name'] . ' ' . $account['email']) ?>">
+          <div class="node-account-name">
+            <strong><?= h($account['full_name']) ?></strong>
+            <span><?= h($account['email']) ?></span>
+          </div>
+          <?php if ($account['role'] === 'admin'): ?>
+            <p class="node-hint">Administrator · Full access (protected)</p>
+          <?php elseif ($account['role'] === 'user'): ?>
+            <form method="post" class="node-assignment-form" data-account="<?= h($account['full_name']) ?>" onsubmit="if(this.dataset.docubizGuard!=='1')return false;">
+              <input type="hidden" name="action" value="assign_nodes">
+              <input type="hidden" name="staff_csrf" value="<?= h($_SESSION['staff_csrf']) ?>">
+              <input type="hidden" name="account_id" value="<?= $accountId ?>">
+              <input type="hidden" name="node_revision" value="<?= h(dbzNodeRevision($account['nodes'])) ?>">
+              <fieldset class="node-options">
+                <legend>Additional access</legend>
+                <?php foreach (dbzAssignableNodes() as $key => $node): ?>
+                  <label class="node-option">
+                    <input type="checkbox" name="nodes[]" value="<?= h($key) ?>" <?= in_array($key, $account['nodes'], true) ? 'checked' : '' ?>>
+                    <span><strong><?= h($node['label']) ?></strong><small><?= h($node['description']) ?></small></span>
+                  </label>
+                <?php endforeach; ?>
+              </fieldset>
+              <!-- Keep this last so truncated form submissions cannot revoke grants. -->
+              <input type="hidden" name="node_form_complete" value="1">
+              <div class="node-actions">
+                <button type="button" class="btn-action node-discard" disabled>Discard Changes</button>
+                <button type="submit" class="btn-add-staff" disabled>Save Permissions</button>
+              </div>
+            </form>
+          <?php else: ?>
+            <p class="node-hint">Account unavailable. Complete the migration before editing.</p>
+          <?php endif; ?>
+        </section>
+      <?php endforeach; ?>
+    </div>
+    <p id="nodeNoMatches" class="node-hint" hidden>No matching accounts.</p>
+  <?php endif; ?>
+</details>
+<style>
+.node-card{margin-bottom:20px}.node-card summary{cursor:pointer;font-size:1rem;font-weight:600}
+.node-hint{font-size:.8rem;margin:12px 0;color:inherit;opacity:.8}
+.node-search-label{display:block;font-size:.8rem;font-weight:500;margin-bottom:6px}
+.node-search{font:inherit;max-width:370px;width:100%;padding:9px 12px;border:1px solid #cbd5e0;border-radius:8px;margin-bottom:10px}
+.node-account{padding:16px 0;border-top:1px solid #dce3e8}.node-account[hidden]{display:none}
+.node-account-name{display:flex;flex-direction:column;gap:2px;margin-bottom:10px;font-size:.88rem}.node-account-name span{font-size:.75rem;opacity:.8;overflow-wrap:anywhere}
+.node-options{border:0;min-width:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:10px}
+.node-options legend{font-size:.75rem;font-weight:600;margin-bottom:8px}
+.node-option{display:flex;align-items:flex-start;gap:10px;padding:10px;border:1px solid #dce3e8;border-radius:8px;cursor:pointer}
+.node-option input{flex-shrink:0;width:17px;height:17px;accent-color:#122b49;margin-top:2px}
+.node-option span{display:flex;flex-direction:column;gap:4px;font-size:.82rem}.node-option small{font-size:.72rem;line-height:1.4;opacity:.84;font-weight:400}
+.node-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:12px}
+.node-actions button:disabled{opacity:.45;cursor:default}
+</style>
+<?php endif; ?>
 <div class="staff-table-card">
 <div style="display:none; margin-bottom:15px;" id="filterArea">
     <label for="departmentFilter" style="font-size:.82rem; margin-right:8px;">Department:</label>
@@ -600,6 +670,7 @@ body {
 
 <form method="post" id="bulkDeleteForm" onsubmit="if (this.dataset.docubizGuard !== '1') return false;">
     <input type="hidden" name="action" value="delete_selected">
+            <input type="hidden" name="staff_csrf" value="<?= h($_SESSION['staff_csrf']) ?>">
     <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px;">
         <span id="selectionCount" style="font-size:.8rem; color:#718096;">Select staff members using the checkboxes.</span>
         <button class="form-btn delete" type="submit" id="bulkDeleteButton" style="display:none;">Delete Selected</button>
@@ -703,6 +774,7 @@ body {
             <button type="button" class="form-btn save" onclick="openEditModal()">Edit Staff</button>
             <form method="post" id="deleteStaffForm" onsubmit="if (this.dataset.docubizGuard !== '1') return false;">
                 <input type="hidden" name="action" value="delete">
+            <input type="hidden" name="staff_csrf" value="<?= h($_SESSION['staff_csrf']) ?>">
                 <input type="hidden" name="id" id="deleteStaffId">
                 <button type="submit" class="form-btn delete">Delete Staff</button>
             </form>
@@ -719,6 +791,7 @@ body {
 
         <form method="post" id="staffForm">
             <input type="hidden" name="action" id="formAction" value="add">
+            <input type="hidden" name="staff_csrf" value="<?= h($_SESSION['staff_csrf']) ?>">
             <input type="hidden" name="id" id="formId">
 
             <div class="form-grid">
@@ -1040,6 +1113,48 @@ updateTable();
 </script>
 <script src="record_confirmation.js?v=<?= substr(hash_file('sha256', __DIR__.'/record_confirmation.js'),0,12) ?>"></script>
 <script>
+const nodeForms = [...document.querySelectorAll('.node-assignment-form')];
+const nodeFormDirty = form => [...form.querySelectorAll('input[name="nodes[]"]')].some(check => check.checked !== check.defaultChecked);
+let nodeSubmissionConfirmed = false;
+nodeForms.forEach(form => {
+    const checks = [...form.querySelectorAll('input[name="nodes[]"]')];
+    const save = form.querySelector('button[type="submit"]');
+    const discard = form.querySelector('.node-discard');
+    const dirty = () => checks.some(check => check.checked !== check.defaultChecked);
+    const refresh = () => { save.disabled = discard.disabled = !dirty(); };
+    checks.forEach(check => check.addEventListener('change', refresh));
+    discard.addEventListener('click', async () => {
+        if (!dirty()) return;
+        if (await DocubizConfirm.request('Discard changes?', 'Restore the previously saved permissions for this user?', 'Discard Changes')) {
+            form.reset();
+            refresh();
+        }
+    });
+    DocubizConfirm.guardForm(form, () => [
+        'Save user permissions?',
+        `Update access for ${form.dataset.account}? ${checks.filter(check => check.checked).length} additional permission(s) selected. Changes apply to the next server request.`
+            + (nodeForms.some(other => other !== form && nodeFormDirty(other)) ? ' Unsaved selections for other accounts will be discarded.' : ''),
+        'Save Permissions'
+    ]);
+    // This listener runs after the confirmation guard. Only the approved submission may navigate.
+    form.addEventListener('submit', event => {
+        if (!event.defaultPrevented) nodeSubmissionConfirmed = true;
+    });
+    refresh();
+});
+window.addEventListener('beforeunload', event => {
+    if (!nodeSubmissionConfirmed && nodeForms.some(nodeFormDirty)) {
+        event.preventDefault();
+        event.returnValue = '';
+    }
+});
+const accountSearch = document.getElementById('nodeAccountSearch');
+if (accountSearch) accountSearch.addEventListener('input', () => {
+    const term = accountSearch.value.trim().toLowerCase();
+    const accounts = [...document.querySelectorAll('.node-account')];
+    accounts.forEach(account => { account.hidden = !account.dataset.search.toLowerCase().includes(term); });
+    document.getElementById('nodeNoMatches').hidden = accounts.some(account => !account.hidden);
+});
 DocubizConfirm.guardForm(document.getElementById('staffForm'),()=>document.getElementById('formAction').value==='edit'?['Save changes?','Are you sure you want to update this staff member?','Save Changes']:null);
 DocubizConfirm.guardForm(document.getElementById('bulkDeleteForm'),()=>['Delete staff records?',`Permanently delete ${document.querySelectorAll('.staff-checkbox:checked').length} selected staff member(s)? This cannot be undone.`,'Delete']);
 DocubizConfirm.guardForm(document.getElementById('deleteStaffForm'),()=>['Delete staff member?','This staff record will be permanently deleted. This cannot be undone.','Delete']);

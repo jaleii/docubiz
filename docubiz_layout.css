@@ -1,0 +1,163 @@
+/*
+ * Shared authenticated-page layout.
+ * Keep navigation in the viewport, while the content scrolls independently.
+ * The flexible header row uses its real height (including responsive wrapping).
+ * No fixed pixel offsets, JS measurements, or changes to node authorization.
+ */
+body:has(> .app-layout) {
+  min-height: 0;
+  overflow: hidden;
+}
+
+body > .app-layout {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100vh; /* Fallback for older browsers. */
+  height: 100dvh;
+  min-height: 0;
+  min-width: 0;
+}
+
+.app-layout > .topbar {
+  flex: 0 0 auto;
+  min-width: 0;
+  position: relative;
+  z-index: 20;
+}
+
+/* Shared dimensions for the top-bar search, including the Finance form.
+ * Scoped to the global navigation so in-content searches are unchanged. */
+.app-layout > .topbar {
+  --db-search-width: 380px;
+  --db-search-height: 36px;
+}
+
+.app-layout > .topbar > .search-bar {
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  width: var(--db-search-width);
+  max-width: 100%;
+  min-width: 0;
+  height: var(--db-search-height);
+}
+
+.app-layout > .topbar > .search-bar input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 8px 45px 8px 16px;
+  font-size: .85rem;
+  border-radius: 20px;
+}
+
+/* The width is shared on every page at the same viewport size. */
+@media (max-width: 1000px) {
+  .app-layout > .topbar {
+    --db-search-width: 230px;
+    height: auto;
+    min-height: 60px;
+    flex-wrap: wrap;
+    row-gap: 8px;
+    padding-block: 8px;
+  }
+}
+
+.app-layout > .main-body {
+  display: flex;
+  flex: 1 1 0%;
+  align-items: stretch;
+  min-height: 0;
+  min-width: 0;
+}
+
+/* Keep the existing sidebar width and responsive icon-only layout. */
+.app-layout > .main-body > .sidebar {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.app-layout > .main-body > .sidebar > * {
+  flex-shrink: 0;
+}
+
+/* On short screens, let the entire menu scroll, including Log Out. */
+.app-layout > .main-body > .sidebar > .sidebar-logout {
+  position: static;
+  margin-top: auto;
+}
+
+.app-layout > .main-body > .content-area {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+/* Keep the Settings menu visible on larger screens too. On smaller screens
+ * retain the original stacked Settings layout and scroll it as one area. */
+@media (min-width: 901px) {
+  .app-layout > .main-body > .content-area:has(> .settings-subsidebar) {
+    overflow: hidden;
+  }
+
+  .content-area > .settings-subsidebar,
+  .content-area > .settings-main {
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+
+  .content-area > .settings-subsidebar > * {
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 900px) {
+  .content-area > .settings-subsidebar {
+    flex-shrink: 0;
+  }
+}
+
+/* Avoid pushing the fixed shell outside the screen when the header is narrow. */
+@media (max-width: 650px) {
+  .app-layout > .topbar {
+    height: auto;
+    min-height: 60px;
+    flex-wrap: wrap;
+    row-gap: 8px;
+    padding-block: 8px;
+    padding-inline: 16px;
+    --db-search-width: 100%;
+  }
+
+  .app-layout > .topbar > .brand-container {
+    width: auto;
+    min-width: 0;
+  }
+
+  .app-layout > .topbar > .search-bar {
+    order: 3;
+    width: var(--db-search-width);
+    max-width: 100%;
+    flex: 0 0 100%;
+  }
+
+  .app-layout > .topbar .profile-info {
+    display: none;
+  }
+}
+
+/* The rental inventory link editor has its own standalone header. */
+body > header.db-standalone-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}

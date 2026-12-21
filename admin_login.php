@@ -1,8 +1,10 @@
-
 <?php
 session_start();
 
+// Keep database bootstrap whitespace from interfering with sessions/HTTP headers.
+ob_start();
 require_once "db.php";
+ob_end_clean();
 
 $loginError = "";
 
@@ -52,6 +54,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                     $stmt->close();
 
                     session_regenerate_id(true);
+                    $_SESSION = [];
 
                     $_SESSION["user_id"] = $userId;
                     $_SESSION["user_name"] = $fullName;

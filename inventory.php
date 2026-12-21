@@ -1,5 +1,12 @@
 <?php
 session_start();
+// Keep database bootstrap whitespace from interfering with sessions/HTTP headers.
+ob_start();
+require_once __DIR__.'/db.php';
+ob_end_clean();
+require_once __DIR__.'/node_permissions.php';
+$dbzAccess = dbzAuthorize($conn, 'inventory', (isset($_GET['stock'])));
+
 if (!isset($_SESSION["user_id"])) {
     header("Location: login.php");
     exit;
@@ -14,16 +21,10 @@ $userId = (int) $_SESSION["user_id"];
 $displayName = trim($_SESSION["user_name"] ?? $_SESSION["full_name"] ?? $_SESSION["user_email"] ?? $_SESSION["email"] ?? "User");
 if ($displayName === "") $displayName = "User";
 $userRoleSession = strtolower(trim($_SESSION["user_role"] ?? $_SESSION["role"] ?? "user"));
-$isAdmin = ($userRoleSession === "admin");
-$displayRole = $isAdmin ? "Admin Staff" : "User";
+$canManageInventory = dbzCan($dbzAccess, 'inventory_manage');
+$displayRole = $dbzAccess->label();
 $avatarText = strtoupper(substr($displayName, 0, 2));
 function inventoryEscape($value) { return htmlspecialchars((string)$value, ENT_QUOTES, "UTF-8"); }
-$roleStmt = $conn->prepare("SELECT role FROM users WHERE id=?");
-$roleStmt->bind_param("i", $userId); $roleStmt->execute();
-$account = $roleStmt->get_result()->fetch_assoc(); $roleStmt->close();
-if (!$account) { http_response_code(403); exit("Account unavailable."); }
-$isAdmin = $account['role'] === 'admin';
-$displayRole = $isAdmin ? "Admin Staff" : "User";
 // Refresh calculated quantities without disturbing selection or open edit dialogs.
 if ($_SERVER['REQUEST_METHOD']==='GET' && ($_GET['stock']??'')==='1') {
     header('Content-Type: application/json; charset=utf-8'); header('Cache-Control: private, no-store');
@@ -38,7 +39,7 @@ $locations = ["Main Storage", "Cold Storage"];
 $errorMessage = "";
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!is_string($_POST['csrf'] ?? null) || !hash_equals($csrf, $_POST['csrf'])) { http_response_code(403); exit('Invalid request token.'); }
-    if (in_array($_POST['action'] ?? '', ['edit_item','delete_selected'], true) && !$isAdmin) { http_response_code(403); exit('Admin access required.'); }
+    if (in_array($_POST['action'] ?? '', ['add_item','edit_item','delete_selected'], true) && !$canManageInventory) { http_response_code(403); exit('Inventory management access required.'); }
 }
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($_POST['action'] ?? '', ['add_item','edit_item'], true)) {
     $editing = $_POST['action'] === 'edit_item';
@@ -74,7 +75,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($_POST['action'] ?? '', ['
 
 // Delete selected items (admin only), same flow as Staff Management.
 if ($_SERVER["REQUEST_METHOD"] === "POST" && ($_POST["action"] ?? "") === "delete_selected") {
-    if (!$isAdmin) {
+    if (!$canManageInventory) {
         header("Location: inventory.php?message=" . urlencode("Only admins can delete inventory items."));
         exit;
     }
@@ -97,19 +98,23 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && ($_POST["action"] ?? "") === "delet
 
     $placeholders = implode(",", array_fill(0, count($ids), "?"));
     $types = str_repeat("i", count($ids));
-    $stmt = $conn->prepare("DELETE FROM inventory_items WHERE id IN ($placeholders)");
-
-    if (!$stmt) {
-        error_log("Bulk inventory delete prepare error: " . $conn->error);
-        header("Location: inventory.php?message=" . urlencode("Unable to delete selected items."));
-        exit;
+    // Legacy catalog links are used only to seed future clear matches. Remove
+    // these references when deleting inventory, but never remove event links.
+    // Any agreement link (including a past event) protects its inventory record.
+    $ok=false; $deleteError=0;
+    try {
+        if (!$conn->begin_transaction()) throw new RuntimeException('Cannot start inventory deletion.');
+        rsStatement($conn, "DELETE FROM rental_inventory_links WHERE inventory_id IN ($placeholders)", $types, ...$ids)->close();
+        $stmt = $conn->prepare("DELETE FROM inventory_items WHERE id IN ($placeholders)");
+        if (!$stmt || !$stmt->bind_param($types, ...$ids)) throw new RuntimeException('Cannot prepare inventory deletion.');
+        if (!$stmt->execute()) throw new RuntimeException('Inventory deletion failed.', $stmt->errno);
+        $stmt->close();
+        if (!$conn->commit()) throw new RuntimeException('Cannot commit inventory deletion.');
+        $ok=true;
+    } catch (Throwable $e) {
+        $conn->rollback(); $deleteError=(int)$e->getCode(); error_log($e->getMessage());
     }
-
-    $stmt->bind_param($types, ...$ids);
-    try { $ok = $stmt->execute(); $deleteError=$stmt->errno; }
-    catch(Throwable $e){$ok=false;$deleteError=(int)$e->getCode();error_log($e->getMessage());}
-    $stmt->close();
-    $deleteMessage=$ok?"Selected items deleted.":($deleteError===1451?"Cannot delete linked inventory. Remove its rental links in Rental Inventory Links first.":"Unable to delete selected items.");
+    $deleteMessage=$ok?"Selected items deleted.":($deleteError===1451?"Cannot delete inventory linked to a rental agreement. Review its event-specific inventory links first.":"Unable to delete selected items.");
     header("Location: inventory.php?message=" . urlencode($deleteMessage));
     exit;
 }
@@ -127,7 +132,7 @@ if ($listQuery) {
 }
 
 $rentalStock=null;
-try {$rentalStock=rsSnapshot($conn,$inventoryItems);}catch(Throwable $e){error_log($e->getMessage());}
+try {$rentalStock=rsSnapshot($conn);}catch(Throwable $e){error_log($e->getMessage());}
 foreach ($inventoryItems as $item) {
     if ($item['category'] !== '' && !in_array($item['category'],$categories,true)) $categories[]=$item['category'];
     if ($item['location'] !== '' && !in_array($item['location'],$locations,true)) $locations[]=$item['location'];
@@ -224,7 +229,7 @@ body{background:#d8dcdb;color:#333;min-height:100vh}
 @media(max-width:1000px){.content-area{padding:24px 20px}.sidebar{width:60px}.sidebar .menu-item span{display:none}.sidebar .menu-item{justify-content:center;padding:13px 10px}.topbar{flex-wrap:wrap}.search-bar{width:250px}}
 @media(max-width:650px){.topbar{gap:12px}.brand-container{min-width:auto}.search-bar{order:3;width:100%;max-width:none}.topbar-actions{margin-left:auto}.profile-info{display:none}.content-area{padding:20px 12px}.page-title{font-size:1.5rem}.inventory-table-card{padding:12px}.action-buttons{gap:6px}}
 
-.inventory-table{min-width:1250px}.inventory-stock-number{font-variant-numeric:tabular-nums;white-space:nowrap}.inventory-stock-shortage[hidden]{display:none}.inventory-stock-shortage{display:block;color:#a52b2b;font-size:.72rem}.rental-stock-notice{font-size:.78rem;line-height:1.6;color:#64748b;margin:0 0 14px}.rental-stock-notice.partial{color:#94651d}.rental-stock-notice.error{color:#a52b2b}.rental-stock-link{text-decoration:none}.page-link{border:0;background:transparent;cursor:pointer;min-width:32px;height:32px}.page-link:first-child,.page-link:last-child{min-width:44px;height:44px;font-size:24px}.page-link:disabled{cursor:default}.inventory-dialog{max-width:620px;max-height:90vh;overflow:auto}.inventory-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}.inventory-fields .form-group{margin:0}.inventory-confirm{max-width:420px}.inventory-confirm h2{font-size:21px;color:#202c3d;font-weight:500;margin-bottom:12px}.inventory-confirm p{font-size:13px;line-height:1.6;color:#202c3d}.inventory-confirm #confirmProceed{background:#122b49;color:#fff}#inventoryConfirm{z-index:1100}@media(max-width:550px){.inventory-fields{grid-template-columns:1fr}}
+.inventory-table{min-width:1250px}.inventory-stock-number{font-variant-numeric:tabular-nums;white-space:nowrap}.inventory-stock-shortage[hidden]{display:none}.inventory-stock-shortage{display:block;color:#a52b2b;font-size:.72rem}.rental-stock-notice{white-space:pre-line;font-size:.78rem;line-height:1.6;color:#64748b;margin:0 0 14px}.rental-stock-notice.partial{color:#94651d}.rental-stock-notice.error{color:#a52b2b}.rental-stock-link{text-decoration:none}.page-link{border:0;background:transparent;cursor:pointer;min-width:32px;height:32px}.page-link:first-child,.page-link:last-child{min-width:44px;height:44px;font-size:24px}.page-link:disabled{cursor:default}.inventory-dialog{max-width:620px;max-height:90vh;overflow:auto}.inventory-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}.inventory-fields .form-group{margin:0}.inventory-confirm{max-width:420px}.inventory-confirm h2{font-size:21px;color:#202c3d;font-weight:500;margin-bottom:12px}.inventory-confirm p{font-size:13px;line-height:1.6;color:#202c3d}.inventory-confirm #confirmProceed{background:#122b49;color:#fff}#inventoryConfirm{z-index:1100}@media(max-width:550px){.inventory-fields{grid-template-columns:1fr}}
 /* Product name and code share one cell, with a readable secondary line. */
 .inventory-table td.inventory-product-cell{min-width:185px;line-height:1.45}
 .inventory-table .inventory-product-name{display:block;font-weight:500;overflow-wrap:break-word}
@@ -315,12 +320,12 @@ body{background:#d8dcdb;color:#333;min-height:100vh}
 <a href="messages.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg><span>Messages</span></a>
 <a href="calendar.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg><span>Calendar</span></a>
 <a href="projects.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg><span>Projects</span></a>
-<a href="inventory.php" class="menu-item active"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg><span>Inventory</span></a>
-<a href="documents.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg><span>Documents</span></a>
-<?php if ($isAdmin): ?>
-<a href="staff_management.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg><span>Staff Management</span></a>
-<a href="finances.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"></line><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg><span>Finances</span></a>
-<?php endif; ?>
+<?php if (dbzCan($dbzAccess, 'inventory')): ?><a href="inventory.php" class="menu-item active"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg><span>Inventory</span></a><?php endif; ?>
+<?php if (dbzCan($dbzAccess, 'documents')): ?><a href="documents.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg><span>Documents</span></a><?php endif; ?>
+
+<?php if (dbzCan($dbzAccess, 'staff')): ?><a href="staff_management.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg><span>Staff Management</span></a><?php endif; ?>
+<?php if (dbzCan($dbzAccess, 'finances')): ?><a href="finances.php" class="menu-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"></line><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg><span>Finances</span></a><?php endif; ?>
+
 </nav>
         <button type="button" class="menu-item sidebar-logout" id="sidebarLogoutButton" aria-label="Log Out" title="Log Out" aria-haspopup="dialog">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 17l5-5-5-5"></path><path d="M15 12H3"></path><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path></svg>
@@ -332,7 +337,7 @@ body{background:#d8dcdb;color:#333;min-height:100vh}
 <div class="page-header">
   <h1 class="page-title">Inventory</h1>
   <div class="action-buttons">
-    <?php if ($isAdmin): ?><a class="btn-action rental-stock-link" href="rental_inventory_mapping.php">Rental Inventory Links</a><?php endif; ?>
+    <?php if ($canManageInventory): ?><a class="btn-action rental-stock-link" href="rental_inventory_mapping.php">Rental Inventory Links</a><?php endif; ?>
     <button class="btn-action" id="sortButton" type="button">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
       Sort
@@ -341,10 +346,10 @@ body{background:#d8dcdb;color:#333;min-height:100vh}
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
       Filter
     </button>
-    <button class="btn-add-items" id="openAddItemModal" type="button">
+    <?php if ($canManageInventory): ?><button class="btn-add-items" id="openAddItemModal" type="button">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
       Add Items
-    </button>
+    </button><?php endif; ?>
   </div>
 </div>
 
@@ -353,8 +358,8 @@ body{background:#d8dcdb;color:#333;min-height:100vh}
 <?php if ($message !== ""): ?><div class="notice-box"><?= inventoryEscape($message) ?></div><?php endif; ?>
 
 <div class="inventory-table-card">
-  <p id="rentalStockNotice" class="rental-stock-notice" role="status">Loading rental availability…</p>
-  <noscript><p class="rental-stock-notice">Reload the page to refresh scheduled stock quantities.</p></noscript>
+  <p id="rentalStockNotice" class="rental-stock-notice" role="status">Checking available inventory…</p>
+  <noscript><p class="rental-stock-notice">Refresh the page to check available inventory.</p></noscript>
   <div class="filter-area" id="filterArea">
     <div class="filter-group">
       <label for="categoryFilter">Category:</label>
@@ -393,7 +398,7 @@ body{background:#d8dcdb;color:#333;min-height:100vh}
     <input type="hidden" name="action" value="delete_selected"><input type="hidden" name="csrf" value="<?= inventoryEscape($csrf) ?>">
     <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px;">
       <span id="selectionCount" style="font-size:.8rem; color:#718096;">Select items using the checkboxes.</span>
-      <?php if ($isAdmin): ?><button class="form-btn delete" type="submit" id="bulkDeleteButton" style="display:none;">Delete Selected</button><?php endif; ?>
+      <?php if ($canManageInventory): ?><button class="form-btn delete" type="submit" id="bulkDeleteButton" style="display:none;">Delete Selected</button><?php endif; ?>
     </div>
 
     <div class="table-scroll">
@@ -406,7 +411,7 @@ body{background:#d8dcdb;color:#333;min-height:100vh}
           <th>Description</th><th>Unit</th>
           <th>Total Quantity</th><th id="stockUseHeading">In Use (Rental)</th><th id="stockAvailableHeading">Available</th>
           <th>Supply History</th>
-          <th>Location</th><?php if ($isAdmin): ?><th>Actions</th><?php endif; ?>
+          <th>Location</th><?php if ($canManageInventory): ?><th>Actions</th><?php endif; ?>
         </tr>
       </thead>
       <tbody id="inventoryTableBody">
@@ -434,7 +439,7 @@ body{background:#d8dcdb;color:#333;min-height:100vh}
           <td class="inventory-stock-number" data-stock="in_use"><?= $rs===null?'—':(int)$rs['in_use'] ?></td>
           <td class="inventory-stock-number" data-stock="available"><span><?= $rs===null||$rs['available']===null?'—':(int)$rs['available'] ?></span><small class="inventory-stock-shortage" <?= empty($rs['shortage'])?'hidden':'' ?>><?= !empty($rs['shortage'])?'Short by '.(int)$rs['shortage']:'' ?></small></td>
           <td class="inventory-supply-date"><?= !empty($item["supply_date"]) ? inventoryEscape(date("Y-m-d H:i:s", strtotime($item["supply_date"]))) : "—" ?></td>
-          <td><?= inventoryEscape($item["location"] ?: "—") ?></td><?php if ($isAdmin): ?><td><button type="button" class="btn-action edit-inventory">Edit</button></td><?php endif; ?>
+          <td><?= inventoryEscape($item["location"] ?: "—") ?></td><?php if ($canManageInventory): ?><td><button type="button" class="btn-action edit-inventory">Edit</button></td><?php endif; ?>
         </tr>
       <?php endforeach; ?>
       </tbody>
@@ -577,7 +582,7 @@ function renderPage() {
             const text = allRows.length === 0
                 ? "No inventory items yet. Click Add Items to add your first product."
                 : "No inventory items match your search or filter.";
-            emptyRow.innerHTML = '<td colspan="<?= $isAdmin ? 11 : 10 ?>" class="table-empty">' + text + '</td>';
+            emptyRow.innerHTML = '<td colspan="<?= $canManageInventory ? 11 : 10 ?>" class="table-empty">' + text + '</td>';
         }
         tableBody.appendChild(emptyRow);
     } else {
@@ -705,7 +710,7 @@ function openEditor(row){form.reset();form.elements.action.value=row?'edit_item'
  Object.entries(map).forEach(([field,key])=>form.elements[field].value=row?(row.dataset[key]||''):(field==='quantity'?'0':field==='supply_date'?formatDate(new Date()):''));
  modal.classList.add('active');form.elements.product_name.focus();
 }
-document.getElementById('openAddItemModal').onclick=()=>openEditor(null);
+const addInventoryButton=document.getElementById('openAddItemModal'); if(addInventoryButton) addInventoryButton.onclick=()=>openEditor(null);
 tableBody.addEventListener('click',e=>{const edit=e.target.closest('.edit-inventory');if(edit)openEditor(edit.closest('tr'));});
 function discard(){confirmAction('Discard changes?','All unsaved changes will be lost. Are you sure you want to discard them?','Discard',()=>{modal.classList.remove('active');form.reset();});}
 document.getElementById('closeAddItemModal').onclick=discard;
@@ -715,17 +720,46 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'){if(confirmModal.cla
 updateTable();
 /* Refresh on opening/returning to this tab, then every 30 seconds while visible. */
 const stockNotice=document.getElementById('rentalStockNotice');
+// Translate stock-link errors into short, actionable messages.
+const canManageRentalLinks=<?= $canManageInventory ? 'true' : 'false' ?>;
+function rentalLinkWarning(reason){
+    const messages={
+        'Unlinked':'Not linked to inventory',
+        'Missing or duplicate inventory record':'Check selected inventory items',
+        'Mixed allocation modes':'Choose one counting option',
+        'Invalid allocated quantity':'Check linked quantities',
+        'Split quantities need review':'Linked quantities do not match the rental quantity'
+    };
+    return messages[reason]||'Check inventory links';
+}
+function formatRentalStockNotice(snapshot, canManage){
+    if(!snapshot||!snapshot.stock)return 'Unable to check available inventory. Refresh the page or contact an administrator.';
+    if(!snapshot.partial){
+        const count=Number(snapshot.active)||0;
+        return `Stock is up to date based on ${count} active rental${count===1?'':'s'}. Last checked: ${snapshot.as_of} (PH time).`;
+    }
+    const issues=snapshot.issues||[];
+    const lines=['Some rented items have not been counted in inventory. Available quantities may be too high.'];
+    for(const issue of issues.slice(0,4)){
+        lines.push(`• ${issue.project_name} (#${issue.project_id}): ${issue.quantity} × ${issue.rental_name} — ${rentalLinkWarning(issue.reason)}.`);
+    }
+    if(issues.length>4){const remaining=issues.length-4;lines.push(`• ${remaining} more item${remaining===1?'':'s'} need${remaining===1?'s':''} attention.`);}
+    const knownProjects=new Set(issues.map(issue=>String(issue.project_id)));
+    const otherInvalid=(snapshot.invalid||[]).filter(id=>!knownProjects.has(String(id)));
+    if(otherInvalid.length)lines.push('Some rental agreements have missing or incorrect details. Check them in Projects.');
+    if(issues.length)lines.push(canManage?'Open Rental Inventory Links to fix the items above.':'Ask an inventory manager to fix the items above.');
+    return lines.join('\n');
+}
 function showStock(snapshot){
     if(!snapshot||!snapshot.stock){
-        stockNotice.className='rental-stock-notice error';stockNotice.textContent='Rental availability unavailable. Check the rental stock migration or reload.';
+        stockNotice.className='rental-stock-notice error';stockNotice.textContent=formatRentalStockNotice(null,canManageRentalLinks);
         for(const row of allRows){row.querySelector('[data-stock="in_use"]').textContent='—';row.querySelector('[data-stock="available"] span').textContent='—';row.querySelector('.inventory-stock-shortage').hidden=true;}
         return;
     }
-    document.getElementById('stockUseHeading').textContent=snapshot.partial?'In Use (Known)':'In Use (Rental)';
+    document.getElementById('stockUseHeading').textContent=snapshot.partial?'In Use (Counted)':'In Use (Rental)';
     document.getElementById('stockAvailableHeading').textContent=snapshot.partial?'Available (Estimated)':'Available';
     stockNotice.className='rental-stock-notice'+(snapshot.partial?' partial':'');
-    const missing=Object.entries(snapshot.unmapped||{}).map(([name,qty])=>`${name} (${qty})`);
-    stockNotice.textContent=`Scheduled stock as of ${snapshot.as_of} (Philippine time) · ${snapshot.active} active rental agreement(s). `+(snapshot.partial?'Partial figures — unmapped or invalid rental lines may change availability. '+(missing.length?'Unlinked: '+missing.join(', ')+'. ':'')+((snapshot.invalid||[]).length?'Review rental agreements with incomplete data. ':''):'Availability is based on scheduled pickup/delivery and return times. ')+(snapshot.partial?'Ask an admin to review rental inventory links.':'');
+    stockNotice.textContent=formatRentalStockNotice(snapshot,canManageRentalLinks);
     for(const row of allRows){
         const v=snapshot.stock[row.dataset.id],use=row.querySelector('[data-stock="in_use"]'),cell=row.querySelector('[data-stock="available"]'),available=cell.querySelector('span'),short=cell.querySelector('small');
         // If the total changed elsewhere, refresh only the stock cells; keep the original row/selection intact.

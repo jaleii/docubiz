@@ -7,7 +7,7 @@
  const make=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;};
  const button=(text,fn)=>{const b=make('button',text);b.type='button';b.addEventListener('click',fn);return b;};
  const say=t=>status.textContent=t;
- async function api(action,body){const r=await fetch('communication_api.php?action='+encodeURIComponent(action)+(action==='feed'&&page==='documents'?'&scope=documents':''),body?{method:'POST',body}:{cache:'no-store'});let j;try{j=await r.json();}catch{throw Error('Server returned an invalid response. Check PHP configuration.');}if(!r.ok||j.error)throw Error(j.error||'Request failed.');return j;}
+ async function api(action,body){const r=await fetch('communication_api.php?action='+encodeURIComponent(action)+(action==='feed'&&page==='documents'?'&scope=documents':''),body?{method:'POST',body}:{cache:'no-store'});let j;try{j=await r.json();}catch{throw Error('Server returned an invalid response. Check PHP configuration.');}if(!r.ok||j.error){const error=Error(j.error||'Request failed.');error.status=r.status;throw error;}return j;}
  function tags(){const selected=$('.comm-selected'),picker=$('.comm-picker');selected.replaceChildren();picker.replaceChildren();const items=[{id:'all',full_name:'All employees'},...(config?.users||[])];for(const u of items){const id=String(u.id),checked=id==='all'?all:recipients.has(id);if(checked){const t=make('span',u.full_name,'comm-tag');t.append(button('×',()=>{if(id==='all')all=false;else recipients.delete(id);tags();}));selected.append(t);}const l=make('label');const c=document.createElement('input');c.type='checkbox';c.checked=checked;c.addEventListener('change',()=>{if(id==='all'){all=c.checked;if(all)recipients.clear();}else{all=false;if(c.checked)recipients.add(id);else recipients.delete(id);}tags();});l.append(c,document.createTextNode(u.full_name));picker.append(l);}}
  function option(){const list=$('.comm-options');if(!list||list.children.length>=10)return;const row=make('div',undefined,'comm-option'),i=document.createElement('input');i.placeholder='Option '+(list.children.length+1);i.maxLength=200;row.append(i,button('×',()=>row.remove()));list.append(row);}
  function showFiles(){const list=$('.comm-file-list');list.replaceChildren();files.forEach((f,i)=>{const r=make('div');r.append(make('span',f.name+' ('+Math.ceil(f.size/1024)+' KB)'),button('×',()=>{files.splice(i,1);showFiles();}));list.append(r);});}
@@ -51,8 +51,76 @@
   selectAll.onchange=()=>{for(const r of visible){if(selectAll.checked)selected.add(r.id);else selected.delete(r.id);}render();};
   const restart=()=>{currentPage=1;render();};for(const el of [sort,types,creators,audience])el.onchange=restart;search.oninput=restart;documentRefresh=restart;render();
  }
- async function load(){const {posts}=await api('feed');feed.replaceChildren();if(page==='documents'){renderDocuments(posts);return;}
- for(const p of posts.filter(p=>page!=='dashboard'||p.kind==='poll')){const card=make('article',undefined,'comm-post');card.append(make('header',p.creator+' · '+(p.kind==='poll'?'Poll':'File')),make('p',p.created_at+' · To: '+p.recipients,'comm-meta'),make('p',p.body,'comm-body'));for(const f of p.files){const a=make('a',f.filename);a.href='communication_api.php?action=download&id='+encodeURIComponent(f.id);card.append(a,make('br'));}if(p.kind==='poll'){const votes=make('div',undefined,'comm-votes');for(const o of p.options){const b=button(o.label+' — '+o.votes+' vote(s)'+(String(p.my_vote)===String(o.id)?' ✓':''),async()=>{b.disabled=true;try{const d=new FormData();d.append('csrf',config.csrf);d.append('action','vote');d.append('post_id',p.id);d.append('option_id',o.id);await api('vote',d);await load();say('Vote saved.');}catch(e){say(e.message);}finally{b.disabled=false;}});if(String(p.my_vote)===String(o.id))b.classList.add('selected');votes.append(b);}card.append(votes);}feed.append(card);}if(!feed.children.length)feed.append(make('p',page==='dashboard'?'No polls yet.':'No updates yet.'));filterFeed();}
+ // The server supplies remaining lifetime in milliseconds. Measuring from
+ // request start makes the UI independent of the server/client time zones and
+ // prevents slow responses from extending the life of a poll.
+ let pollExpiryTimer=null, feedRequest=0;
+ function pollDeadline(p, requestedAt){
+  const remaining=Number(p.poll_remaining_ms);
+  return Number.isFinite(remaining)&&remaining>0?requestedAt+remaining:0;
+ }
+ function pruneExpiredPolls(){
+  if(page==='documents')return;
+  if(pollExpiryTimer!==null){clearTimeout(pollExpiryTimer);pollExpiryTimer=null;}
+  const now=Date.now();
+  let next=Infinity;
+  for(const card of feed.querySelectorAll('[data-poll-deadline]')){
+   const deadline=Number(card.dataset.pollDeadline);
+   if(!Number.isFinite(deadline)||deadline<=now)card.remove();
+   else next=Math.min(next,deadline);
+  }
+  if(!feed.children.length)feed.append(make('p',page==='dashboard'?'No active polls.':'No updates yet.'));
+  if(Number.isFinite(next))pollExpiryTimer=setTimeout(pruneExpiredPolls,Math.max(1,next-Date.now()));
+ }
+ async function load(){
+  const request=++feedRequest,requestedAt=Date.now();
+  const {posts}=await api('feed');
+  if(request!==feedRequest)return;
+  feed.replaceChildren();
+  if(page==='documents'){renderDocuments(posts);return;}
+  for(const p of posts.filter(p=>page!=='dashboard'||p.kind==='poll')){
+   const isPoll=p.kind==='poll';
+   const deadline=isPoll?pollDeadline(p,requestedAt):Infinity;
+   if(isPoll&&deadline<=Date.now())continue;
+   const card=make('article',undefined,'comm-post');
+   if(isPoll)card.dataset.pollDeadline=String(deadline);
+   card.append(make('header',p.creator+' · '+(isPoll?'Poll':'File')),make('p',p.created_at+' · To: '+p.recipients,'comm-meta'),make('p',p.body,'comm-body'));
+   for(const f of p.files){const a=make('a',f.filename);a.href='communication_api.php?action=download&id='+encodeURIComponent(f.id);card.append(a,make('br'));}
+   if(isPoll){
+    const votes=make('div',undefined,'comm-votes');
+    for(const o of p.options){
+     const b=button(o.label+' — '+o.votes+' vote(s)'+(String(p.my_vote)===String(o.id)?' ✓':''),async()=>{
+      if(Date.now()>=deadline){pruneExpiredPolls();say('This poll has expired.');return;}
+      if(!config)return;
+      b.disabled=true;
+      try{
+       const d=new FormData();d.append('csrf',config.csrf);d.append('action','vote');d.append('post_id',p.id);d.append('option_id',o.id);
+       await api('vote',d);await load();say('Vote saved.');
+      }catch(e){
+       if(e.status===410||e.status===404){card.remove();pruneExpiredPolls();}
+       say(e.message);
+      }finally{b.disabled=false;}
+     });
+     if(String(p.my_vote)===String(o.id))b.classList.add('selected');
+     votes.append(b);
+    }
+    card.append(votes);
+   }
+   feed.append(card);
+  }
+  pruneExpiredPolls();filterFeed();
+ }
+ // Also prune and refresh on return to a page, because background tabs can
+ // have their timers throttled. Do not disturb document table selections.
+ function refreshPollsOnReturn(){
+  if(page==='documents')return;
+  pruneExpiredPolls();
+  if(config)load().catch(e=>say(e.message));
+ }
+ if(page!=='documents'){
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshPollsOnReturn();});
+  window.addEventListener('pageshow',event=>{if(event.persisted)refreshPollsOnReturn();});
+ }
  async function init(){tags();switchTab(kind);try{config=await api('config');tags();await load();}catch(e){say(e.message);}}
  root.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>switchTab(b.dataset.tab)));
  $('[data-recipients]').onclick=()=>$('.comm-picker').hidden=!$('.comm-picker').hidden;
